@@ -1,0 +1,8 @@
+{
+  "input": "part.3mf",
+  "search": "full",
+  "budget": 12,
+  "objective": "balanced",
+  "allow_warnings": false,
+  "allow_tradeoffs": false
+}

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+engines/
+probe/
+runs/
+*.3mf
+*.gcode
+*.stl
+*.log
+.slicerx-jobs/
+*.egg-info/
+
+dist/
+build/
+.repo-launcher.json

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slicerx"
+version = "0.1.0"
+description = "Offline 3D print optimization using real OrcaSlicer slicing"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/TheJarv1s/SlicerX"
+Issues = "https://github.com/TheJarv1s/SlicerX/issues"
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
+
+[project.scripts]
+slicerx = "slicerx.cli:main"
+slicerx-mcp = "slicerx.mcp_server:main"
+slicerx-api = "slicerx.rest:main"
+
+[tool.setuptools.packages.find]
+include = ["slicerx*"]

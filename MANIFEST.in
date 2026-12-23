@@ -1,0 +1,4 @@
+include README.ru.md CHANGELOG.md VERIFICATION.md
+recursive-include docs *.md *.json *.png
+recursive-include examples *.json
+include uv.lock

@@ -1,0 +1,123 @@
+{
+  "engine": "OrcaSlicer 2.5.4",
+  "printer": "Bambu Lab P1S",
+  "nozzle_mm": 0.4,
+  "filament": "PETG Basic",
+  "bed": "Textured PEI",
+  "source_triangles": 1268688,
+  "imported_triangles": 1268614,
+  "source_dimensions_mm": [
+    227.968,
+    129.973,
+    195.382
+  ],
+  "all_imported_mesh_signatures_equal": true,
+  "physical_print_performed": false,
+  "candidates": [
+    {
+      "candidate": "original",
+      "seconds": 62659.447,
+      "total_grams": 443.9964,
+      "support_grams": 236.4068,
+      "model_grams": 207.5897,
+      "layer_mm": 0.2,
+      "support_type": "normal(auto)",
+      "review_required": false,
+      "warnings": [
+        "bed_temperature_too_high_than_filament [level 3]"
+      ]
+    },
+    {
+      "candidate": "layout-rotate",
+      "seconds": 62669.705,
+      "total_grams": 443.9963,
+      "support_grams": 236.4068,
+      "model_grams": 207.5896,
+      "layer_mm": 0.2,
+      "support_type": "normal(auto)",
+      "review_required": false,
+      "warnings": [
+        "bed_temperature_too_high_than_filament [level 3]"
+      ]
+    },
+    {
+      "candidate": "support-tree",
+      "seconds": 63042.571,
+      "total_grams": 342.5108,
+      "support_grams": 134.7705,
+      "model_grams": 207.7403,
+      "layer_mm": 0.2,
+      "support_type": "tree(auto)",
+      "review_required": true,
+      "warnings": [
+        "bed_temperature_too_high_than_filament [level 3]"
+      ]
+    },
+    {
+      "candidate": "layer-024",
+      "seconds": 55391.682,
+      "total_grams": 444.829,
+      "support_grams": 233.9328,
+      "model_grams": 210.8962,
+      "layer_mm": 0.24,
+      "support_type": "normal(auto)",
+      "review_required": true,
+      "warnings": [
+        "bed_temperature_too_high_than_filament [level 3]"
+      ]
+    },
+    {
+      "candidate": "infill-gyroid",
+      "seconds": 64539.073,
+      "total_grams": 441.6778,
+      "support_grams": 236.4068,
+      "model_grams": 205.271,
+      "layer_mm": 0.2,
+      "support_type": "normal(auto)",
+      "review_required": true,
+      "warnings": [
+        "bed_temperature_too_high_than_filament [level 3]"
+      ]
+    },
+    {
+      "candidate": "combined-support-settings",
+      "seconds": 53058.235,
+      "total_grams": 337.616,
+      "support_grams": 126.5551,
+      "model_grams": 211.0609,
+      "layer_mm": 0.24,
+      "support_type": "tree(auto)",
+      "review_required": true,
+      "warnings": [
+        "bed_temperature_too_high_than_filament [level 3]"
+      ]
+    }
+  ],
+  "gui_recheck": {
+    "source": "OrcaSlicer 2.5.4 desktop Preview; separate re-slices, rounded displayed values",
+    "project_copy_changes": [
+      "added missing relative extrusion counter reset in layer-change setting",
+      "removed prior slice cache before GUI slicing"
+    ],
+    "candidates": [
+      {
+        "candidate": "original",
+        "displayed_total_minutes": 1123,
+        "total_grams": 444.0,
+        "model_grams": 207.59,
+        "support_and_interface_grams": 236.41,
+        "layers": 1107
+      },
+      {
+        "candidate": "combined-support-settings",
+        "displayed_total_minutes": 1058,
+        "total_grams": 337.58,
+        "model_grams": 211.06,
+        "support_and_interface_grams": 126.52,
+        "layers": 814
+      }
+    ],
+    "time_difference_vs_cli_unresolved": true,
+    "physical_print_performed": false
+  }
+}

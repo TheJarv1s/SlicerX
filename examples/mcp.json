@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "slicerx": {
+      "command": "D:\\tools\\SlicerX\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "slicerx.mcp_server"
+      ],
+      "env": {
+        "SLICERX_WORKSPACE": "D:\\models"
+      }
+    }
+  }
+}
