@@ -3,7 +3,7 @@
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Version](https://img.shields.io/badge/Version-0.1.0-2e6e52)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.1.1-2e6e52)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/License-MIT-298C79)](LICENSE)
 
 [English](README.md) · **Русский**
@@ -56,6 +56,8 @@ uv sync --locked --extra mcp
 uv run slicerx --help
 ```
 
+**О путях в примерах:** выполняйте команды CLI из папки, куда клонировали SlicerX (после `cd SlicerX`). Имена `part.3mf`, `part.stl` и `machine.json` / `process.json` / `filament.json` приведены для примера: замените их своими существующими файлами модели и экспортированными пресетами. Можно указывать относительные пути (от текущей папки) или свои абсолютные пути Windows. Пути с пробелами заключайте в кавычки. Папка результата должна быть новой. Необязательно устанавливать SlicerX на диск D: или в любую другую конкретную папку.
+
 ### Оптимизация
 
 ```powershell
@@ -74,15 +76,23 @@ uv run slicerx optimize part.stl --out comparison-02 --machine machine.json --pr
 
 ## MCP stdio
 
-Укажите существующую рабочую папку. Все пути инструментов должны быть относительными внутри неё.
+Укажите существующую рабочую папку с моделями. Пути к моделям и пресетам в MCP должны быть относительными внутри неё, а не обязательно внутри папки установки SlicerX.
+
+**Рекомендуется:** автоматически сформируйте JSON с вашими реальными путями. Выполните команду из папки SlicerX после `uv sync --locked --extra mcp`. Когда появится запрос, введите путь к существующей папке с моделями. Скопируйте полученный JSON в конфигурацию MCP-клиента (если уже есть другие серверы, добавьте только запись `slicerx`).
+
+```powershell
+$root=(Get-Location).Path; $workspace=(Resolve-Path -LiteralPath (Read-Host 'Путь к существующей папке с моделями')).Path; @{mcpServers=@{slicerx=@{command=(Join-Path $root '.venv\Scripts\python.exe');args=@('-m','slicerx.mcp_server');env=@{SLICERX_WORKSPACE=$workspace}}}} | ConvertTo-Json -Depth 6
+```
+
+**Ручной пример (замените оба пути):** `C:\path\to\SlicerX` — условная папка установки, `C:\path\to\models` — условная папка с моделями. В JSON обратная косая черта экранируется двойной `\\`, а в реальном пути Windows используется один `\`.
 
 ```json
 {
   "mcpServers": {
     "slicerx": {
-      "command": "D:\\tools\\SlicerX\\.venv\\Scripts\\python.exe",
+      "command": "C:\\path\\to\\SlicerX\\.venv\\Scripts\\python.exe",
       "args": ["-m", "slicerx.mcp_server"],
-      "env": {"SLICERX_WORKSPACE": "D:\\models"}
+      "env": {"SLICERX_WORKSPACE": "C:\\path\\to\\models"}
     }
   }
 }
@@ -93,10 +103,10 @@ uv run slicerx optimize part.stl --out comparison-02 --machine machine.json --pr
 ## Локальный REST API
 
 ```powershell
-$env:SLICERX_WORKSPACE='D:\models'; $env:SLICERX_API_TOKEN=[guid]::NewGuid().ToString('N'); uv run slicerx-api
+$env:SLICERX_WORKSPACE=(Resolve-Path -LiteralPath (Read-Host 'Путь к существующей папке с моделями')).Path; $env:SLICERX_API_TOKEN=[guid]::NewGuid().ToString('N'); uv run slicerx-api
 ```
 
-Запросы требуют Bearer-токен. Сервер слушает только `127.0.0.1:8766`. Методы: GET /health, POST /jobs, GET /jobs/{id}, POST /inspect. [Пример тела задания](examples/job.json). Запускайте один транспорт на рабочую папку: данные активных задач хранятся в процессе, завершённые отчёты на диске. Подробнее в [английском README](README.md).
+Запросы требуют Bearer-токен. Сервер слушает только `127.0.0.1:8766`. Методы: GET /health, POST /jobs, GET /jobs/{id}, POST /inspect. [Пример тела задания](examples/job.json): укажите имя своего файла относительно рабочей папки. Запускайте один транспорт на рабочую папку: данные активных задач хранятся в процессе, завершённые отчёты на диске. Подробнее в [английском README](README.md).
 
 ## Безопасность и ограничения
 

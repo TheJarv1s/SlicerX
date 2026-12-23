@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-23
+
+- Clarify relative, absolute and JSON-escaped Windows paths in English and Russian usage instructions.
+- Add a PowerShell command to generate MCP configuration with real installation and workspace paths, and clarify REST workspace setup.
+- Label sample configuration files as templates; include the examples guide and branded SVG/PNG assets in the source package.
+- Include the updated repository branding without changing optimization algorithms.
+
 ## [0.1.0] - 2026-12-23
 
 - Add bounded two-stage orientation, arrangement, support and process-setting search.

@@ -3,7 +3,7 @@
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Version](https://img.shields.io/badge/Version-0.1.0-2e6e52)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.1.1-2e6e52)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/License-MIT-298C79)](LICENSE)
 
 **English** · [Русский](README.ru.md)
@@ -61,14 +61,16 @@ uv sync --locked --extra mcp
 uv run slicerx --help
 ```
 
+**Paths in these examples:** run the CLI commands from the cloned SlicerX folder after `cd SlicerX`. The filenames `part.3mf`, `part.stl`, and `machine.json` / `process.json` / `filament.json` are examples – replace them with your existing model or exported presets. You can use relative paths (relative to the current directory) or your own absolute Windows paths. Quote paths containing spaces. The output folder must not already exist. No particular drive letter or installation directory is required.
+
 A native Orca or Bambu-format project 3MF with embedded print settings:
 ```powershell
-uv run slicerx optimize "D:\models\part.3mf" --out "D:\models\comparison-01" --objective balanced
+uv run slicerx optimize ".\part.3mf" --out ".\comparison-01" --objective balanced
 ```
 
 An STL with three complete exported JSON presets (machine, process, filament), including the matching plate type in the process configuration:
 ```powershell
-uv run slicerx optimize "D:\models\part.stl" --out "D:\models\comparison-02" --machine "D:\profiles\machine.json" --process "D:\profiles\process.json" --filament "D:\profiles\filament.json"
+uv run slicerx optimize ".\part.stl" --out ".\comparison-02" --machine ".\machine.json" --process ".\process.json" --filament ".\filament.json"
 ```
 
 `--orca` can set an exact executable. Otherwise the Windows installed Orca program is selected, then an optional locally provisioned portable copy, then PATH. A compatible build with `--export-statistics` is required. No cloud API keys or subscription.
@@ -77,15 +79,23 @@ Output: `report.json`, `report.md`, per-orientation archives/logs, and `best.3mf
 
 ## MCP stdio
 
-Set `SLICERX_WORKSPACE` to an explicit existing folder. Use only relative paths inside it. The optional MCP SDK is installed via the extra above.
+Set `SLICERX_WORKSPACE` to an existing folder containing your models. Every model/preset path passed to MCP is relative to that workspace, not necessarily to the SlicerX installation. The optional MCP SDK is installed via the extra above.
+
+**Recommended:** generate the configuration with your actual paths automatically. Run this from the cloned SlicerX folder after `uv sync --locked --extra mcp`. When prompted, enter the path to your existing model folder. Copy the resulting JSON into your MCP client's configuration (merge the `slicerx` entry if other servers are already configured).
+
+```powershell
+$root=(Get-Location).Path; $workspace=(Resolve-Path -LiteralPath (Read-Host 'Existing models folder')).Path; @{mcpServers=@{slicerx=@{command=(Join-Path $root '.venv\Scripts\python.exe');args=@('-m','slicerx.mcp_server');env=@{SLICERX_WORKSPACE=$workspace}}}} | ConvertTo-Json -Depth 6
+```
+
+**Manual example (replace both paths):** `C:\path\to\SlicerX` is a placeholder for your installation, and `C:\path\to\models` is a placeholder for your existing model folder. JSON escapes Windows backslashes as `\\`; the actual filesystem path uses a single `\`.
 
 ```json
 {
   "mcpServers": {
     "slicerx": {
-      "command": "D:\\tools\\SlicerX\\.venv\\Scripts\\python.exe",
+      "command": "C:\\path\\to\\SlicerX\\.venv\\Scripts\\python.exe",
       "args": ["-m", "slicerx.mcp_server"],
-      "env": {"SLICERX_WORKSPACE": "D:\\tools\\SlicerX"}
+      "env": {"SLICERX_WORKSPACE": "C:\\path\\to\\models"}
     }
   }
 }
@@ -96,12 +106,12 @@ Tools: `slicerx_submit` (returns job ID), `slicerx_status` (poll), `slicerx_insp
 ## REST API
 
 ```powershell
-$env:SLICERX_WORKSPACE='D:\tools\SlicerX'; $env:SLICERX_API_TOKEN=[guid]::NewGuid().ToString('N'); uv run python -m slicerx.rest
+$env:SLICERX_WORKSPACE=(Resolve-Path -LiteralPath (Read-Host 'Existing models folder')).Path; $env:SLICERX_API_TOKEN=[guid]::NewGuid().ToString('N'); uv run python -m slicerx.rest
 ```
 
-The server is opt-in and listens only on 127.0.0.1:8766. Bearer token is required. Endpoints: GET /health, POST /jobs, GET /jobs/{id}, POST /inspect. Example body for POST /jobs: {"input":"models/part.3mf","orientations":["original","x90","x-90"],"objective":"balanced"}. No browser origins, no arbitrary output paths or command parameters. Run one transport instance per workspace for this release. Job state shared in-process, not across separately launched processes; completed report is reusable on disk.
+The server is opt-in and listens only on 127.0.0.1:8766. Bearer token is required. Endpoints: GET /health, POST /jobs, GET /jobs/{id}, POST /inspect. Example body for POST /jobs (replace the relative model filename): {"input":"part.3mf","orientations":["original","x90","x-90"],"objective":"balanced"}. No browser origins, no arbitrary output paths or command parameters. Run one transport instance per workspace for this release. Job state shared in-process, not across separately launched processes; completed report is reusable on disk.
 
-## Expanded search (0.1.0)
+## Expanded search
 
 `--search full` runs a bounded orientation stage and explores the best measured orientation with layout, support and settings variants. Other modes: `layout`, `supports`, `settings`, or legacy `orientation`. `--budget` (1–32) bounds the total number of actual slices. Each candidate gets a separate folder. `full` may test a combined support/settings candidate if both independent variants were measured and budget remains.
 
