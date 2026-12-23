@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+<title id="title">SlicerX folded SX ribbon</title>
+<defs>
+<linearGradient id="s" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#59E8BE"/><stop offset="1" stop-color="#099B89"/></linearGradient>
+<linearGradient id="b" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFA451"/><stop offset="1" stop-color="#D45A29"/></linearGradient>
+<linearGradient id="f" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFD19B"/><stop offset="1" stop-color="#FF9250"/></linearGradient>
+<clipPath id="cs"><path d="M77 26 L44 26 Q29 26 21 37 Q14 47 18 59 Q22 70 37 73 L46 74 Q54 75 55 80 Q56 87 46 87 L28 87 L15 102 L46 102 Q66 102 72 86 Q80 67 61 60 Q55 57 43 56 Q34 55 34 49 Q34 42 44 42 L88 42 Z"/></clipPath>
+</defs>
+<rect x="2" y="2" width="124" height="124" rx="26" fill="#101D2B" stroke="#648481" stroke-width="1.6"/>
+<path d="M77 26 L44 26 Q29 26 21 37 Q14 47 18 59 Q22 70 37 73 L46 74 Q54 75 55 80 Q56 87 46 87 L28 87 L15 102 L46 102 Q66 102 72 86 Q80 67 61 60 Q55 57 43 56 Q34 55 34 49 Q34 42 44 42 L88 42 Z" fill="url(#s)"/>
+<path d="M13 46 46 42 46 56 13 61Z" fill="#096F76" opacity=".22" clip-path="url(#cs)"/>
+<path d="M22 87 66 64 72 80 46 103 8 103Z" fill="#00897A" opacity=".16" clip-path="url(#cs)"/>
+<path d="M61 35 L78 35 L119 102 L101 102 Z" fill="url(#b)"/>
+<path d="M102 35 L120 35 L78 102 L60 102 Z" fill="url(#f)"/>
+<path d="M82 69 91 83 99 69 90 55Z" fill="#AA4924" opacity=".20"/>
+</svg>

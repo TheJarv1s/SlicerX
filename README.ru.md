@@ -1,6 +1,4 @@
-<div align="center">
-
-![SlicerX — offline 3D print optimization](docs/assets/cover.png)
+# SlicerX
 
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
@@ -10,9 +8,7 @@
 
 [English](README.md) · **Русский**
 
-</div>
-
-# SlicerX
+![SlicerX logo and studio render of the real benchmark model](docs/assets/cover.png)
 
 Локальный оптимизатор подготовки к 3D-печати поверх OrcaSlicer. Сравнивает реальную нарезку модели в разных ориентациях, вариантах компоновки, поддержек и настроек процесса. Интерфейсы: CLI, MCP и защищённый локальный REST API. Принтер, облачные API и подписка не нужны.
 

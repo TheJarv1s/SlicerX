@@ -1,6 +1,4 @@
-<div align="center">
-
-![SlicerX — offline 3D print optimization](docs/assets/cover.png)
+# SlicerX
 
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
@@ -10,9 +8,7 @@
 
 **English** · [Русский](README.ru.md)
 
-</div>
-
-# SlicerX
+![SlicerX logo and studio render of the real benchmark model](docs/assets/cover.png)
 
 Optimize 3D print preparation with real OrcaSlicer slicing, rather than a heuristic filament or duration calculator. Compare orientation, layout, supports and selected process settings through a local CLI, MCP server or authenticated loopback REST API. Every recommendation is backed by a sliced project and checked against the baseline. No physical printer connection is required.
 
