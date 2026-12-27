@@ -1,26 +1,12 @@
 """Command line entrypoint for SlicerX."""
 import argparse
 import json
-import os
-import shutil
 import sys
 from pathlib import Path
 from .engine import ORIENTATIONS, OBJECTIVES, SliceError, optimize, read_metrics
 from dataclasses import asdict
 from .tuning import SEARCH_MODES
-
-def locate_engine(explicit=None):
-    if explicit: p=Path(explicit)
-    elif os.getenv("SLICERX_ORCA"): p=Path(os.environ["SLICERX_ORCA"])
-    else:
-        candidates=[Path(os.getenv("ProgramFiles",r"C:\Program Files"))/"OrcaSlicer"/"orca-slicer.exe",
-                    Path(__file__).resolve().parent.parent/"engines"/"orca-2.5.4"/"orca-slicer.exe"]
-        found=shutil.which("orca-slicer")
-        if found: candidates.append(Path(found))
-        p=next((x for x in candidates if x.is_file()),None)
-        if p is None: raise FileNotFoundError("OrcaSlicer not found; supply --orca")
-    if not p.is_file(): raise FileNotFoundError(p)
-    return p.resolve()
+from .doctor import locate_engine
 
 def main(argv=None):
     parser=argparse.ArgumentParser(prog="slicerx",description="Optimize 3D-print candidates by actual offline OrcaSlicer slicing.")

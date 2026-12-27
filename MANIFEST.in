@@ -2,3 +2,4 @@ include README.ru.md CHANGELOG.md VERIFICATION.md
 recursive-include docs *.md *.json *.png *.svg
 recursive-include examples *.json *.md
 include uv.lock
+include scripts/smoke_transports.py

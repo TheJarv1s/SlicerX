@@ -75,7 +75,7 @@ uv run slicerx optimize ".\part.stl" --out ".\comparison-02" --machine ".\machin
 
 `--orca` can set an exact executable. Otherwise the Windows installed Orca program is selected, then an optional locally provisioned portable copy, then PATH. A compatible build with `--export-statistics` is required. No cloud API keys or subscription.
 
-Output: `report.json`, `report.md`, per-orientation archives/logs, and `best.3mf` only if a candidate passes policy. Exit 0: recommendation; 3: comparison complete, no recommended candidate; 2: invalid input or infrastructure error.
+Output: `report.json`, `report.md`, per-orientation archives/logs, and `best.3mf` (sliced evidence) plus `best-project.3mf` (editable project without cached G-code/statistics) only if a candidate passes policy. Open the editable project in OrcaSlicer with the matching printer vendor; review native profile warnings. See [project round-trip compatibility and estimates](docs/project-roundtrip.md). Exit 0: recommendation; 3: comparison complete, no recommended candidate; 2: invalid input or infrastructure error.
 
 ## MCP stdio
 

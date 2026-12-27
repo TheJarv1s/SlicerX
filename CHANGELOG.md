@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- Preserve embedded 3MF settings during OrcaSlicer re-import; reject protected-setting drift even in the baseline.
+- Reject embedded external post-processing commands before offline slicing.
+- Normalize missing relative-extrusion layer resets in a working copy and re-slice before ranking if an STL import first produces an incompatible project.
+- Export a cache-free editable `best-project.3mf` alongside the original sliced evidence.
+- Document and reproduce the Bambu-versus-generic estimator discrepancy; keep all native safety warnings.
+- Make MCP/REST smoke tests independent of ignored development fixtures, with a choice of explicit 3MF or a generated box.
+
 ## [0.1.1] - 2026-12-23
 
 - Clarify relative, absolute and JSON-escaped Windows paths in English and Russian usage instructions.

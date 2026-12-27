@@ -11,3 +11,11 @@ No physical printer was connected. Print estimates, material use, mesh preservat
 ## 0.1.1 maintenance release
 
 Documentation, example configuration and branding updates only; optimization algorithms are unchanged. The offline unit tests and packaging are rerun before release. See the [examples guide](examples/README.md) for path configuration.
+
+## Unreleased project round-trip change
+
+- 40 offline tests passed.
+- Actual six-candidate Gothic Castle comparison and re-import reproduced the winner; both original and optimized were freshly sliced in the actual GUI with the correct Bambu P1S vendor preset.
+- MCP and REST each submitted, polled and inspected a real two-color fixture and a newly generated single-color box.
+- [Detailed round-trip report, numerical evidence and screenshots](docs/project-roundtrip.md).
+- Physical printing, broad multi-printer verification and multi-plate support remain unverified/not implemented.
