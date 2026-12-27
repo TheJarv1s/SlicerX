@@ -19,6 +19,8 @@ _OPTIONS = {
     "max_time": {"type": "number", "exclusiveMinimum": 0},
     "max_waste": {"type": "number", "minimum": 0},
     "allow_adhesion_risk": {"type": "boolean"},
+    "printer_profile": {"type": "string", "minLength": 1},
+    "repair": {"enum": ["auto", "always", "off"]},
     "machine": _PATH, "process": _PATH, "filament": _PATH,
 }
 # Legacy v0.2 plan.json mapping when warning_policy is absent:
@@ -39,11 +41,11 @@ def _operation(name, summary, properties, required, fields, mutates=False):
 
 OPERATIONS = {op["name"]: op for op in (
     _operation("doctor", "Check Python, workspace and OrcaSlicer capabilities.",
-               {"explicit_orca": _PATH, "workspace": _PATH}, [], ["ok", "orca_version", "errors"]),
+               {"explicit_orca": _PATH, "workspace": _PATH}, [], ["ok", "orca_version", "local_printer_profiles", "errors"]),
     _operation("inspect", "Inspect a model, project or sliced plate.",
-               {"path": _PATH}, ["path"], ["mode", "path"]),
+               {"path": _PATH}, ["path"], ["mode", "path", "printer_supported_locally", "mesh_health"]),
     _operation("plan", "Validate inputs and plan candidate slices.",
-               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices", "warning_policy", "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "orientation_ranking"]),
+               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices", "warning_policy", "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "printer_profile", "repair", "printer_remap", "mesh_health", "orientation_ranking"]),
     _operation("optimize", "Slice candidates and select a winner.",
                _EXECUTION, ["source", "output"], ["winner", "best_3mf", "best_project_3mf"], True),
     _operation("execute", "Execute an optimization with a local request receipt.",

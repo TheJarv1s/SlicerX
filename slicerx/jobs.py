@@ -107,6 +107,8 @@ class Jobs:
         max_time: float | None = None,
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
+        printer_profile: str | None = None,
+        repair: str = "auto",
     ):
         source, profiles = self._inputs(input, machine, process, filament)
         return engine.build_plan(
@@ -115,6 +117,8 @@ class Jobs:
             budget=budget, allow_tradeoffs=allow_tradeoffs, warning_policy=warning_policy,
             lock_z=lock_z, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
+            printer_profile=printer_profile, repair=repair,
+            orca_exe=self.exe if self.exe.is_file() else None,
         )
 
     def _input_files(self, source, profiles):
@@ -161,6 +165,8 @@ class Jobs:
         max_time: float | None = None,
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
+        printer_profile: str | None = None,
+        repair: str = "auto",
     ):
         source, profiles = self._inputs(input, machine, process, filament)
         if orientations is not None and (not isinstance(orientations, list) or not 1 <= len(orientations) <= 6
@@ -179,6 +185,8 @@ class Jobs:
         lock_z, no_supports, max_time, max_waste = engine.normalize_constraints(
             lock_z, no_supports, max_time, max_waste
         )
+        norm_repair = engine.normalize_repair_mode(repair)
+        norm_printer_profile = engine._normalize_printer_profile(printer_profile)
         options = dict(
             orientations=None if orientations is None else list(orientations),
             objective=norm_obj,
@@ -194,11 +202,15 @@ class Jobs:
             max_time=max_time,
             max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
+            printer_profile=norm_printer_profile,
+            repair=norm_repair,
         )
         expected_digests = self._snapshot_inputs(source, profiles)
         if request_id is not None:
             validate_request_id(request_id)
-            plan = engine.build_plan(source, **options)
+            plan = engine.build_plan(
+                source, **options, orca_exe=self.exe if self.exe.is_file() else None
+            )
             if (plan["input_sha256"] != expected_digests["input"]
                     or self._snapshot_inputs(source, profiles) != expected_digests):
                 raise ValueError("Input or profile changed during submission")

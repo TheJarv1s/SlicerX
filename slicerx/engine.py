@@ -17,7 +17,9 @@ from typing import Callable
 from xml.etree import ElementTree as ET
 from .adhesion import assess_adhesion_risk, evaluate_adhesion_block, inspect_first_layer
 from .geometry import inspect_geometry, GeometryError, rank_orientations, rotate_project, same_dimensions
+from .profiles import check_project_printer_support, remap_project_printer, resolve_target_printer
 from .project import project_config, normalized_config, prepare_project, write_project, validate_offline_config
+from .repair import DEFAULT_REPAIR_MODE, REPAIR_MODES, inspect_mesh_health, normalize_repair_mode, repair_mesh
 
 ORIENTATIONS = {
     "original": (), "x90": ("--rotate-x", "90"), "x-90": ("--rotate-x", "-90"),
@@ -491,6 +493,29 @@ def _save_report(directory, report):
         active_constraints.append("allow_adhesion_risk=true")
     if active_constraints:
         rows.append("Constraints: " + "; ".join(active_constraints))
+    pr = report.get("printer_remap")
+    if isinstance(pr, dict):
+        if pr.get("applied"):
+            bed = pr.get("bed_size_mm")
+            bed_s = f" ({bed[0]:g}x{bed[1]:g}x{bed[2]:g}mm)" if isinstance(bed, list) and len(bed) >= 3 else ""
+            rows.append(f"Printer remap: {pr.get('from_printer')} -> {pr.get('to_printer')}{bed_s}; reason: {pr.get('reason')}")
+        elif pr.get("reason"):
+            rows.append(f"Printer remap: none ({pr.get('reason')})")
+    mr = report.get("mesh_repair")
+    if isinstance(mr, dict):
+        if mr.get("applied"):
+            b = mr.get("before") or {}
+            a = mr.get("after") or {}
+            rows.append(
+                f"Mesh repair ({mr.get('mode')}): applied (steps={','.join(mr.get('steps') or [])}, "
+                f"open_edges {b.get('open_edges')}->{a.get('open_edges')}, "
+                f"winding {b.get('inconsistent_winding_edges')}->{a.get('inconsistent_winding_edges')}, "
+                f"aabb_delta={mr.get('aabb_delta_mm')}mm)"
+            )
+        elif mr.get("rolled_back"):
+            rows.append(f"Mesh repair ({mr.get('mode')}): rolled back ({mr.get('reason')})")
+        elif mr.get("reason"):
+            rows.append(f"Mesh repair ({mr.get('mode')}): skipped ({mr.get('reason')})")
     ranking = report.get("orientation_ranking")
     if isinstance(ranking, dict) and isinstance(ranking.get("orientations"), list) and ranking["orientations"]:
         is_mc = bool(ranking.get("is_multicolor"))
@@ -571,6 +596,27 @@ def _save_report(directory, report):
     rows.append("\nInput unchanged. Orientation may change strength/surface quality; inspect the result in Orca before printing. Warnings are never silently discarded. Settings marked REVIEW need explicit approval to rank. Pareto options: "+", ".join(report.get("pareto",[]))+".")
     (directory/"report.md").write_text("\n".join(rows)+"\n",encoding="utf-8")
 
+def _compact_mesh_health(health: dict) -> dict:
+    out = {
+        "is_watertight": health.get("is_watertight"),
+        "open_edges": health.get("open_edges"),
+        "non_manifold_edges": health.get("non_manifold_edges"),
+        "inconsistent_winding_edges": health.get("inconsistent_winding_edges"),
+        "needs_repair": bool(health.get("needs_repair", False)),
+    }
+    if health.get("skipped_large_mesh"):
+        out["skipped_large_mesh"] = True
+    return out
+
+
+def _normalize_printer_profile(printer_profile: str | None) -> str | None:
+    if printer_profile is None:
+        return None
+    if not isinstance(printer_profile, str) or not printer_profile.strip():
+        raise ValueError("Invalid --printer-profile value")
+    return printer_profile.strip()
+
+
 def _build_plan_internal(
     source,
     orientations=None,
@@ -589,8 +635,12 @@ def _build_plan_internal(
     max_time: float | None = None,
     max_waste: float | None = None,
     allow_adhesion_risk: bool = False,
+    printer_profile: str | None = None,
+    repair: str = DEFAULT_REPAIR_MODE,
     *,
     _include_ranking: bool = True,
+    _orca_exe: Path | None = None,
+    _include_mesh_health: bool = True,
 ) -> tuple[dict, dict[str, str]]:
     from .tuning import SEARCH_MODES
     source = Path(source).resolve()
@@ -608,9 +658,32 @@ def _build_plan_internal(
     lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
     policy = normalize_warning_policy(warning_policy, allow_warnings)
     effective_allow = policy == "allow"
+    norm_printer_profile = _normalize_printer_profile(printer_profile)
+    norm_repair = normalize_repair_mode(repair)
     if orientations is not None and (not isinstance(orientations, (list, tuple))
                                     or any(not isinstance(o, str) or o not in ORIENTATIONS for o in orientations)):
         raise ValueError("Invalid orientations")
+    printer_remap_preview = None
+    if norm_printer_profile is not None:
+        if source.suffix.lower() == ".stl":
+            if norm_printer_profile.lower() != "auto":
+                raise ValueError("--printer-profile applies to 3MF projects; STL uses --machine/--process/--filament")
+            printer_remap_preview = {
+                "applied": False,
+                "from_printer": None,
+                "to_printer": None,
+                "reason": "non_3mf_input",
+                "bed_size_mm": None,
+            }
+        else:
+            decision = resolve_target_printer(norm_printer_profile, source, orca_exe=_orca_exe)
+            printer_remap_preview = {
+                "applied": bool(decision["applied"]),
+                "from_printer": decision["from_printer"],
+                "to_printer": decision["to_printer"],
+                "reason": decision["reason"],
+                "bed_size_mm": decision["bed_size_mm"],
+            }
     limit = budget if search == "orientation" else max(1, min(6, budget // 2))
     orientation_ranking = None
     if lock_z:
@@ -625,6 +698,12 @@ def _build_plan_internal(
         if _include_ranking:
             orientation_ranking = rank_orientations(source, objective=norm_objective)
         order = list(dict.fromkeys(["original", *orientations]))[:limit]
+    mesh_health_summary = None
+    if _include_mesh_health:
+        try:
+            mesh_health_summary = _compact_mesh_health(inspect_mesh_health(source))
+        except Exception:
+            mesh_health_summary = None
     profiles = {}
     if source.suffix.lower()==".stl":
         _profile_args(machine,process,filament)
@@ -646,19 +725,23 @@ def _build_plan_internal(
         "max_time": max_time, "max_waste": max_waste,
     }
     v04_params = {**v04_w1_params, "allow_adhesion_risk": allow_adhesion_risk}
+    v05_w1_params = {**v04_params, "printer_profile": norm_printer_profile, "repair": norm_repair}
     digests = {
         "v02": hashlib.sha256(json.dumps({**v02_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v03": hashlib.sha256(json.dumps({**v03_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v04_w1": hashlib.sha256(json.dumps({**v04_w1_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v04": hashlib.sha256(json.dumps({**v04_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v05_w1": hashlib.sha256(json.dumps({**v05_w1_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
     }
     plan = {
-        **v04_params,
+        **v05_w1_params,
         "input": str(source),
         "input_sha256": _hash(source),
-        "params_sha256": digests["v04"],
+        "params_sha256": digests["v05_w1"],
         "max_slices": len(order) if search == "orientation" else budget,
         "orientation_ranking": orientation_ranking,
+        "printer_remap": printer_remap_preview,
+        "mesh_health": mesh_health_summary,
     }
     return plan, digests
 
@@ -681,11 +764,16 @@ def build_plan(
     max_time: float | None = None,
     max_waste: float | None = None,
     allow_adhesion_risk: bool = False,
+    printer_profile: str | None = None,
+    repair: str = DEFAULT_REPAIR_MODE,
+    *,
+    orca_exe: Path | None = None,
 ) -> dict:
     plan, _ = _build_plan_internal(
         source, orientations, objective, machine, process, filament,
         timeout, allow_warnings, search, budget, allow_tradeoffs, warning_policy,
         lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
+        printer_profile=printer_profile, repair=repair, _orca_exe=orca_exe,
     )
     return plan
 
@@ -719,6 +807,8 @@ def optimize(
     max_time: float | None = None,
     max_waste: float | None = None,
     allow_adhesion_risk: bool = False,
+    printer_profile: str | None = None,
+    repair: str = DEFAULT_REPAIR_MODE,
     *,
     _expected_plan=None,
     _legacy_v02_plan: bool = False,
@@ -735,20 +825,24 @@ def optimize(
     lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
     policy = normalize_warning_policy(warning_policy, allow_warnings)
     effective_allow = policy == "allow"
-    compat = _plan_compat or ("v02" if _legacy_v02_plan else "v04")
-    def checked_plan(include_ranking: bool = True):
+    norm_printer_profile = _normalize_printer_profile(printer_profile)
+    norm_repair = normalize_repair_mode(repair)
+    compat = _plan_compat or ("v02" if _legacy_v02_plan else "v05_w1")
+    def checked_plan(include_ranking: bool = True, include_mesh_health: bool = False):
         plan, digests = _build_plan_internal(
             source, orientations, objective, machine, process, filament, timeout,
             allow_warnings, search, budget, allow_tradeoffs, warning_policy,
             lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
-            _include_ranking=include_ranking,
+            printer_profile=norm_printer_profile, repair=norm_repair,
+            _include_ranking=include_ranking, _orca_exe=exe,
+            _include_mesh_health=include_mesh_health,
         )
         expected_digest = digests[compat]
         if _expected_plan is not None and (plan["input_sha256"], expected_digest) != _expected_plan:
             raise SliceError("Input or optimization parameters differ from the submitted plan")
         return plan
 
-    plan = checked_plan(include_ranking=(_orientation_ranking is None))
+    plan = checked_plan(include_ranking=(_orientation_ranking is None), include_mesh_health=False)
     orientation_ranking = _orientation_ranking if _orientation_ranking is not None else plan.get("orientation_ranking")
     order = plan["stage1_orientations"]
     before = plan["input_sha256"]
@@ -759,9 +853,66 @@ def optimize(
     prepared_geometry=None
     expected_profile=None
     input_reset=False
+    printer_remap=None
+    mesh_repair=None
+
+    working_input = source
+    if source.suffix.lower() == ".3mf" and norm_printer_profile is not None:
+        remapped_tmp = output / "_remapped-input.3mf"
+        printer_remap = remap_project_printer(
+            working_input, remapped_tmp, target_printer=norm_printer_profile, orca_exe=exe
+        )
+        if printer_remap.get("applied"):
+            working_input = remapped_tmp
+        else:
+            remapped_tmp.unlink(missing_ok=True)
+    elif norm_printer_profile is not None:
+        printer_remap = {
+            "applied": False,
+            "from_printer": None,
+            "to_printer": None,
+            "reason": "non_3mf_input",
+            "bed_size_mm": None,
+        }
+
+    if norm_repair == "off":
+        mesh_repair = {"mode": "off", "applied": False, "rolled_back": False, "reason": "disabled"}
+    else:
+        repaired_tmp = output / (
+            "_repaired-input.3mf" if source.suffix.lower() == ".3mf" else "prepared-input.stl"
+        )
+        if norm_repair == "always":
+            r_res = repair_mesh(working_input, repaired_tmp)
+            mesh_repair = {"mode": "always", **r_res}
+            if r_res.get("applied"):
+                working_input = repaired_tmp
+            else:
+                repaired_tmp.unlink(missing_ok=True)
+        else:
+            health = inspect_mesh_health(working_input)
+            if health.get("needs_repair"):
+                r_res = repair_mesh(working_input, repaired_tmp)
+                mesh_repair = {"mode": "auto", **r_res}
+                if r_res.get("applied"):
+                    working_input = repaired_tmp
+                else:
+                    repaired_tmp.unlink(missing_ok=True)
+            else:
+                mesh_repair = {
+                    "mode": "auto",
+                    "applied": False,
+                    "rolled_back": False,
+                    "reason": "skipped_large_mesh" if health.get("skipped_large_mesh") else "mesh_healthy",
+                    "before": health,
+                }
+
     if source.suffix.lower()==".3mf":
         prepared_source=output/"prepared-input.3mf"
-        expected_profile,input_reset=prepare_project(source,prepared_source)
+        expected_profile,input_reset=prepare_project(working_input,prepared_source)
+        for tmp_name in ("_remapped-input.3mf", "_repaired-input.3mf"):
+            (output / tmp_name).unlink(missing_ok=True)
+    else:
+        prepared_source = working_input
     def evaluate_orientation(o):
         work=output/o;work.mkdir()
         (work/"data").mkdir()
@@ -967,6 +1118,8 @@ def optimize(
             "unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),
             "objective":norm_objective,"lock_z":lock_z,"no_supports":no_supports,"max_time":max_time,"max_waste":max_waste,
             "allow_adhesion_risk":allow_adhesion_risk,
+            "printer_profile":norm_printer_profile,"repair":norm_repair,
+            "printer_remap":printer_remap,"mesh_repair":mesh_repair,
             "orientation_ranking":orientation_ranking,
             "warning_policy":policy,"allow_warnings":effective_allow,"allow_tradeoffs":allow_tradeoffs,"search":search,"budget":budget,
             "pareto":pareto(
@@ -1001,12 +1154,13 @@ def _profile_diff(before, after):
             if key not in before or key not in after or before[key] != after[key]}
 
 
-def inspect_source(path: Path) -> dict:
+def inspect_source(path: Path, *, orca_exe: Path | None = None) -> dict:
     path = Path(path)
     _validate_input(path)
     if path.suffix.lower() == ".stl":
+        mesh_health = _compact_mesh_health(inspect_mesh_health(path))
         return {"mode": "stl_preflight", "path": str(path), "size_bytes": path.stat().st_size,
-                "triangles": binary_stl_triangle_count(path)}
+                "triangles": binary_stl_triangle_count(path), "mesh_health": mesh_health}
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         sliced = any(re.fullmatch(r"Metadata/plate_\d+\.(gcode|statistics\.json)", name) for name in names)
@@ -1022,10 +1176,33 @@ def inspect_source(path: Path) -> dict:
         return {"mode": "sliced", "path": str(path), "metrics": asdict(read_metrics(path))}
     cfg = project_config(path)
     objects = inspect_geometry(path)["objects"]
-    return {"mode": "project_preflight", "path": str(path), "printer_model": cfg["printer_model"],
-            "filament_type": cfg["filament_type"], "filament_colour": cfg.get("filament_colour"),
-            "object_count": len(objects), "triangles": sum(obj["triangles"] for obj in objects),
-            "has_post_process": False}
+    mesh_health = _compact_mesh_health(inspect_mesh_health(path))
+    result = {
+        "mode": "project_preflight",
+        "path": str(path),
+        "printer_model": cfg["printer_model"],
+        "printer_settings_id": cfg.get("printer_settings_id"),
+        "filament_type": cfg["filament_type"],
+        "filament_colour": cfg.get("filament_colour"),
+        "object_count": len(objects),
+        "triangles": sum(obj["triangles"] for obj in objects),
+        "has_post_process": False,
+        "mesh_health": mesh_health,
+    }
+    try:
+        from .doctor import locate_engine
+        exe = Path(orca_exe) if orca_exe is not None else locate_engine()
+    except FileNotFoundError:
+        exe = None
+    if exe is not None and exe.is_file():
+        try:
+            sup = check_project_printer_support(path, orca_exe=exe)
+            result["printer_supported_locally"] = bool(sup["printer_supported_locally"])
+            if sup["compatibility_issues"]:
+                result["printer_compatibility_issues"] = list(sup["compatibility_issues"])
+        except Exception:
+            pass
+    return result
 
 
 def verify_target(target: Path, source: Path | None = None, *, check_report_source=True) -> dict:

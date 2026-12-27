@@ -193,9 +193,31 @@ def compact_report(report: dict) -> dict:
         out["warning_policy"] = report["warning_policy"]
     if "objective" in report:
         out["objective"] = report["objective"]
-    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk"):
+    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "printer_profile", "repair"):
         if c_key in report:
             out[c_key] = report[c_key]
+    if isinstance(report.get("printer_remap"), dict):
+        out["printer_remap"] = report["printer_remap"]
+    if isinstance(report.get("mesh_repair"), dict):
+        mr = report["mesh_repair"]
+        compact_mr = {
+            k: mr[k]
+            for k in ("mode", "applied", "rolled_back", "reason", "steps", "aabb_delta_mm")
+            if k in mr and mr[k] is not None
+        }
+        if isinstance(mr.get("before"), dict):
+            compact_mr["before"] = {
+                k: mr["before"].get(k)
+                for k in ("triangles", "open_edges", "non_manifold_edges", "inconsistent_winding_edges", "is_watertight", "skipped_large_mesh")
+                if k in mr["before"]
+            }
+        if isinstance(mr.get("after"), dict):
+            compact_mr["after"] = {
+                k: mr["after"].get(k)
+                for k in ("triangles", "open_edges", "non_manifold_edges", "inconsistent_winding_edges", "is_watertight")
+                if k in mr["after"]
+            }
+        out["mesh_repair"] = compact_mr
     if isinstance(report.get("orientation_ranking"), dict):
         out["orientation_ranking"] = report["orientation_ranking"]
     if "baseline_warnings" in report:
@@ -347,6 +369,28 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         lines.append(f"constraints: {', '.join(active_constraints)}")
     if report.get("allow_adhesion_risk"):
         lines.append("allow_adhesion_risk: true")
+    pr = report.get("printer_remap")
+    if isinstance(pr, dict):
+        if pr.get("applied"):
+            bed = pr.get("bed_size_mm")
+            bed_s = f" bed={bed[0]:g}x{bed[1]:g}x{bed[2]:g}mm" if isinstance(bed, list) and len(bed) >= 3 else ""
+            lines.append(f"printer_remap: {pr.get('from_printer')} -> {pr.get('to_printer')}{bed_s} ({pr.get('reason')})")
+        elif pr.get("reason"):
+            lines.append(f"printer_remap: none ({pr.get('reason')})")
+    mr = report.get("mesh_repair")
+    if isinstance(mr, dict):
+        if mr.get("applied"):
+            b = mr.get("before") or {}
+            a = mr.get("after") or {}
+            lines.append(
+                f"mesh_repair: applied (mode={mr.get('mode')}, open={b.get('open_edges')}->{a.get('open_edges')}, "
+                f"winding={b.get('inconsistent_winding_edges')}->{a.get('inconsistent_winding_edges')}, "
+                f"aabb_delta={mr.get('aabb_delta_mm')}mm)"
+            )
+        elif mr.get("rolled_back"):
+            lines.append(f"mesh_repair: rolled_back ({mr.get('reason')})")
+        elif mr.get("reason") and mr.get("mode") != "auto":
+            lines.append(f"mesh_repair: none (mode={mr.get('mode')}, {mr.get('reason')})")
     baseline_warnings = report.get("baseline_warnings")
     if isinstance(baseline_warnings, list) and baseline_warnings:
         lines.append(f"baseline_warnings: {'; '.join(str(w) for w in baseline_warnings)}")
@@ -458,6 +502,7 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         "status", "winner", "objective", "warning_policy", "baseline_warnings", "saved", "pareto",
         "review_alternative", "artifacts", "candidates", "unverified", "error",
         "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "orientation_ranking",
+        "printer_profile", "repair", "printer_remap", "mesh_repair",
     }
     for key, value in report.items():
         if key not in handled:

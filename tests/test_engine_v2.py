@@ -110,8 +110,12 @@ class EngineV2Tests(unittest.TestCase):
         self.assertEqual(verify_target(project)["checks"][0]["mode"], "project_preflight")
         stl = self.root / "triangle.stl"
         stl.write_bytes(bytes(80) + struct.pack("<I", 1) + bytes(50))
-        self.assertEqual(inspect_source(stl), {"mode": "stl_preflight", "size_bytes": 134,
-                                             "triangles": 1, "path": str(stl)})
+        stl_info = inspect_source(stl)
+        self.assertEqual(
+            {k: stl_info[k] for k in ("mode", "size_bytes", "triangles", "path")},
+            {"mode": "stl_preflight", "size_bytes": 134, "triangles": 1, "path": str(stl)},
+        )
+        self.assertIsInstance(stl_info.get("mesh_health"), dict)
         with ZipFile(project, "a") as archive:
             archive.writestr("Metadata/plate_1.gcode", "partial")
         self.assertFalse(verify_target(project)["ok"])
