@@ -384,3 +384,210 @@ class CliV2Test(unittest.TestCase):
         code, diff_toon = _run_cli(["diff", str(a), str(b)])
         self.assertEqual(code, 0)
         self.assertIn("seconds: -20", diff_toon)
+
+    def test_warning_policy_cli_conflicts_receipt_and_legacy_plan(self):
+        source = self.root / "warn-src.3mf"
+        artifact(source, warnings=["W1"])
+
+        # Conflicting --allow-warnings with explicit --warning-policy strict or no-new -> exit 2
+        for policy in ("strict", "no-new"):
+            code, out = _run_cli([
+                "plan", str(source),
+                "--allow-warnings",
+                "--warning-policy", policy,
+                "--format", "json",
+            ])
+            self.assertEqual(code, 2)
+            self.assertIn("Conflicting", json.loads(out)["error"])
+
+        # Default plan is no-new; --allow-warnings alone normalizes to allow
+        plan_default = self.root / "plan-default.json"
+        code, out = _run_cli(["plan", str(source), "--orientations", "original", "--save-plan", str(plan_default), "--format", "json"])
+        self.assertEqual(code, 0)
+        pd = json.loads(out)
+        self.assertEqual(pd["warning_policy"], "no-new")
+        self.assertFalse(pd["allow_warnings"])
+
+        plan_strict = self.root / "plan-strict.json"
+        code, out = _run_cli([
+            "plan", str(source), "--orientations", "original",
+            "--warning-policy", "strict", "--save-plan", str(plan_strict), "--format", "json",
+        ])
+        self.assertEqual(code, 0)
+        ps = json.loads(out)
+        self.assertEqual(ps["warning_policy"], "strict")
+        self.assertNotEqual(pd["params_sha256"], ps["params_sha256"])
+
+        plan_allow_flag = self.root / "plan-allow-flag.json"
+        code, out = _run_cli([
+            "plan", str(source), "--orientations", "original",
+            "--allow-warnings", "--save-plan", str(plan_allow_flag), "--format", "json",
+        ])
+        self.assertEqual(code, 0)
+        paf = json.loads(out)
+        self.assertEqual(paf["warning_policy"], "allow")
+        self.assertTrue(paf["allow_warnings"])
+
+        def same_warn_runner(args, work, timeout):
+            artifact(work / "sliced.3mf", warnings=["W1"])
+            return 0, ""
+
+        def wrapped_optimize(*args, **kwargs):
+            kwargs.setdefault("runner", same_warn_runner)
+            return engine_optimize(*args, **kwargs)
+
+        with patch("slicerx.cli.locate_engine", return_value=Path("fake-orca")), \
+             patch("slicerx.cli.optimize", side_effect=wrapped_optimize):
+            # Default no-new accepts baseline warning -> exit 0
+            code, out_ok = _run_cli([
+                "execute", "--plan", str(plan_default), "--out", str(self.root / "run-wp-ok"),
+                "--confirm", "--request-id", "wp.req.01", "--format", "json",
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out_ok)["winner"], "original")
+
+            # Receipt conflict when warning_policy changes under same request-id -> exit 2
+            code, out_conf = _run_cli([
+                "execute", "--plan", str(plan_strict), "--out", str(self.root / "run-wp-conf"),
+                "--confirm", "--request-id", "wp.req.01", "--format", "json",
+            ])
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(out_conf)["status"], "error")
+
+            # Strict rejects baseline warning -> exit 3 (no_winner)
+            code, out_strict = _run_cli([
+                "execute", "--plan", str(plan_strict), "--out", str(self.root / "run-wp-strict"),
+                "--confirm", "--request-id", "wp.req.strict", "--format", "json",
+            ])
+            self.assertEqual(code, 3)
+            self.assertIsNone(json.loads(out_strict)["winner"])
+
+            # Legacy v0.2 plan (no warning_policy field) with allow_warnings=false -> strict (exit 3)
+            import hashlib
+            legacy_params = {
+                "stage1_orientations": ["original"], "search": "orientation", "budget": 18,
+                "objective": "balanced", "timeout": 180, "allow_warnings": False, "allow_tradeoffs": False,
+            }
+            legacy_digest = hashlib.sha256(json.dumps({**legacy_params, "profiles": {}}, sort_keys=True).encode()).hexdigest()
+            legacy_plan = {
+                **legacy_params, "input": str(source.resolve()), "input_sha256": pd["input_sha256"],
+                "params_sha256": legacy_digest, "max_slices": 1, "profiles": {},
+            }
+            legacy_file = self.root / "plan-legacy-false.json"
+            legacy_file.write_text(json.dumps(legacy_plan), encoding="utf-8")
+            code, out_leg = _run_cli([
+                "execute", "--plan", str(legacy_file), "--out", str(self.root / "run-wp-legacy"),
+                "--confirm", "--request-id", "wp.req.legacy", "--format", "json",
+            ])
+            self.assertEqual(code, 3)
+            self.assertIsNone(json.loads(out_leg)["winner"])
+
+            # Legacy v0.2 plan with allow_warnings=true -> allow (exit 0)
+            legacy_params_true = {**legacy_params, "allow_warnings": True}
+            legacy_digest_true = hashlib.sha256(json.dumps({**legacy_params_true, "profiles": {}}, sort_keys=True).encode()).hexdigest()
+            legacy_plan_true = {
+                **legacy_params_true, "input": str(source.resolve()), "input_sha256": pd["input_sha256"],
+                "params_sha256": legacy_digest_true, "max_slices": 1, "profiles": {},
+            }
+            legacy_file_true = self.root / "plan-legacy-true.json"
+            legacy_file_true.write_text(json.dumps(legacy_plan_true), encoding="utf-8")
+            code, out_leg_t = _run_cli([
+                "execute", "--plan", str(legacy_file_true), "--out", str(self.root / "run-wp-legacy-t"),
+                "--confirm", "--request-id", "wp.req.legacyt", "--format", "json",
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out_leg_t)["winner"], "original")
+
+    def test_export_candidate_success_and_fail_closed(self):
+        from slicerx.engine import inspect_source
+
+        run_dir = self.root / "exp-run"
+        cand_dir = run_dir / "support-tree"
+        cand_dir.mkdir(parents=True)
+        sliced = cand_dir / "sliced.3mf"
+        artifact(sliced, time=80.0, weight=9.0)
+        cfg = project_config(sliced)
+        cfg.update({"enable_support": "1", "support_type": "tree(auto)"})
+        tmp_cfg = cand_dir / "tmp.3mf"
+        write_project(sliced, tmp_cfg, cfg, strip_slice=False)
+        tmp_cfg.replace(sliced)
+
+        report = {
+            "schema": 3,
+            "input_sha256": "a" * 64,
+            "candidates": [
+                {
+                    "orientation": "support-tree",
+                    "group": "support",
+                    "review_required": True,
+                    "geometry_verified": True,
+                    "error": None,
+                    "profile_diff": {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+                },
+                {
+                    "orientation": "broken",
+                    "group": "settings",
+                    "review_required": True,
+                    "geometry_verified": False,
+                    "error": "slicer crashed",
+                    "profile_diff": {},
+                },
+                {
+                    "orientation": "unverified",
+                    "group": "settings",
+                    "review_required": True,
+                    "geometry_verified": False,
+                    "error": None,
+                    "profile_diff": {},
+                },
+                {
+                    "orientation": "missing-file",
+                    "group": "support",
+                    "review_required": True,
+                    "geometry_verified": True,
+                    "error": None,
+                    "profile_diff": {},
+                },
+            ],
+        }
+        (run_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+        # Default --out path: <run_dir>/<candidate>-project.3mf (JSON output)
+        code, out = _run_cli(["export-candidate", str(run_dir), "support-tree", "--format", "json"])
+        self.assertEqual(code, 0, out)
+        res = json.loads(out)
+        expected_out = (run_dir / "support-tree-project.3mf").resolve()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["candidate"], "support-tree")
+        self.assertEqual(res["group"], "support")
+        self.assertTrue(res["review"])
+        self.assertEqual(res["profile_diff"], {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}})
+        self.assertEqual(Path(res["output_project_3mf"]), expected_out)
+        self.assertEqual(len(res["output_sha256"]), 64)
+        self.assertTrue(expected_out.is_file())
+        self.assertEqual(inspect_source(expected_out)["mode"], "project_preflight")
+        self.assertEqual(project_config(expected_out), project_config(sliced))
+
+        # Explicit --out path (TOON output)
+        custom_out = self.root / "custom" / "exported.3mf"
+        code, toon = _run_cli(["export-candidate", str(run_dir), "support-tree", "--out", str(custom_out)])
+        self.assertEqual(code, 0, toon)
+        self.assertIn("ok: true", toon)
+        self.assertIn("candidate: support-tree", toon)
+        self.assertTrue(custom_out.is_file())
+
+        # Fail-closed exit 2 cases
+        empty_dir = self.root / "empty-run"
+        empty_dir.mkdir()
+        for target_dir, cand in (
+            (empty_dir, "support-tree"),        # missing report.json
+            (run_dir, "does-not-exist"),        # unknown candidate
+            (run_dir, "broken"),                # candidate has error
+            (run_dir, "unverified"),            # geometry_verified is False
+            (run_dir, "missing-file"),          # missing sliced.3mf
+            (run_dir, "support-tree"),          # destination already exists
+        ):
+            with self.subTest(target=target_dir.name, cand=cand):
+                code, err_out = _run_cli(["export-candidate", str(target_dir), cand, "--format", "json"])
+                self.assertEqual(code, 2, err_out)
+                self.assertEqual(json.loads(err_out)["status"], "error")

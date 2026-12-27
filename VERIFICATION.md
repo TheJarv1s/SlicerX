@@ -1,6 +1,6 @@
 # Verification
 
-Release 0.2.0 is validated with **92 offline unit tests** (zero `ResourceWarning`s) covering selection, archive and geometry validation, round-trip compatibility, tuning policy, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
+Release 0.3.0 is validated with **104 offline unit tests** (zero `ResourceWarning`s) covering selection, archive and geometry validation, rotated 3MF grounding and in-plane Z-rotation checks, `--warning-policy {no-new,strict,allow}`, `review_alternative` highlighting, `slicerx export-candidate`, round-trip compatibility, tuning policy, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
 
 - [AXI CLI specification and safety guarantees](docs/axi-cli.md)
 - [Project round-trip compatibility and Bambu-mode GUI verification](docs/project-roundtrip.md)
@@ -9,6 +9,13 @@ Release 0.2.0 is validated with **92 offline unit tests** (zero `ResourceWarning
 - [Gothic Castle benchmark](docs/benchmark-castle.md)
 
 No physical printer was connected. Print estimates, material use, mesh preservation and safety-policy checks are not a physical print quality guarantee.
+
+## 0.3.0 release
+
+- 104 offline tests passed (`uv run --no-sync python -m unittest discover -s tests -v`).
+- Wave 1: rotated 3MF grounding and in-plane Z-rotation validation from `--arrange` / `--allow-rotations`.
+- Wave 2: `--warning-policy {no-new,strict,allow}` (default `no-new`) with `baseline_warnings`, `inherited_warnings`, and `warnings_added`.
+- Wave 3: `review_alternative` highlighting when `allow_tradeoffs=false` and `slicerx export-candidate` for cache-free editable project export without re-slicing.
 
 ## 0.2.0 release
 

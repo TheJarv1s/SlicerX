@@ -69,8 +69,41 @@ class MetricsTest(unittest.TestCase):
     def test_warning_is_not_implicit_approval(self):
         f=self.p/"sliced.3mf"; artifact(f,warnings=["bed_temperature_too_high_than_filament"])
         m=read_metrics(f); c=Candidate("original",str(f),m)
-        self.assertIsNone(select_winner([c],"time"))
+        self.assertIsNone(select_winner([c],"time",warning_policy="strict"))
+        self.assertEqual(select_winner([c],"time"),c)
         self.assertEqual(select_winner([c],"time",allow_warnings=True),c)
+        f2=self.p/"sliced2.3mf"; artifact(f2,time=80,warnings=["bed_temperature_too_high_than_filament","support_needed"])
+        c2=Candidate("x90",str(f2),read_metrics(f2))
+        self.assertEqual(select_winner([c,c2],"time"),c)
+        self.assertEqual(select_winner([c,c2],"time",warning_policy="allow"),c2)
+        self.assertEqual(select_winner([c,c2],"time",allow_warnings=True),c2)
+    def test_warning_policy_no_new_strict_allow_in_optimize(self):
+        source=self.p/"warn.3mf"; artifact(source,warnings=["W1"])
+        def runner_same(args,cwd,timeout):
+            artifact(cwd/"sliced.3mf",time=80 if cwd.name=="x90" else 100,warnings=["W1"])
+            return 0,""
+        r=optimize(source,self.p/"w-default",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_same)
+        self.assertEqual(r["warning_policy"],"no-new")
+        self.assertEqual(r["baseline_warnings"],["W1 [level 3]"])
+        self.assertEqual(r["winner"],"x90")
+        self.assertEqual(r["candidates"][1]["inherited_warnings"],["W1 [level 3]"])
+        self.assertEqual(r["candidates"][1]["warnings_added"],[])
+        def runner_new(args,cwd,timeout):
+            warns=["W1","W2"] if cwd.name=="x90" else ["W1"]
+            artifact(cwd/"sliced.3mf",time=80 if cwd.name=="x90" else 100,warnings=warns)
+            return 0,""
+        r2=optimize(source,self.p/"w-new",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_new)
+        self.assertEqual(r2["winner"],"original")
+        self.assertEqual(r2["candidates"][1]["inherited_warnings"],["W1 [level 3]"])
+        self.assertEqual(r2["candidates"][1]["warnings_added"],["W2 [level 3]"])
+        r3=optimize(source,self.p/"w-strict",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_same,warning_policy="strict")
+        self.assertIsNone(r3["winner"])
+        r4=optimize(source,self.p/"w-allow",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_new,warning_policy="allow")
+        self.assertEqual(r4["winner"],"x90")
+        with self.assertRaises(ValueError):
+            optimize(source,self.p/"w-conflict",self.p/"fake.exe",["original"],allow_warnings=True,warning_policy="strict",runner=runner_same)
+        with self.assertRaises(ValueError):
+            optimize(source,self.p/"w-conflict2",self.p/"fake.exe",["original"],allow_warnings=True,warning_policy="no-new",runner=runner_same)
     def test_objectives_differ(self):
         a,b=self.p/"a.3mf",self.p/"b.3mf"; artifact(a,time=100,weight=10);artifact(b,time=80,weight=13)
         ca,cb=Candidate("original",str(a),read_metrics(a)),Candidate("x90",str(b),read_metrics(b))
@@ -107,5 +140,105 @@ class MetricsTest(unittest.TestCase):
         r=optimize(source,self.p/"work",self.p/"fake.exe",["original","x90"],runner=fake_runner)
         self.assertEqual(r["winner"],"original")
         self.assertIsNotNone(r["candidates"][1]["error"])
+
+    def test_review_alternative_selection_and_gating(self):
+        from slicerx.engine import select_review_alternative
+        source = self.p / "rev.3mf"
+        artifact(source, time=100.0, weight=10.0)
+        # Update source settings so support-tree produces a clear profile_diff
+        with zipfile.ZipFile(source) as z:
+            entries = {n: z.read(n) for n in z.namelist()}
+        cfg = json.loads(entries["Metadata/project_settings.config"])
+        cfg.update({"enable_support": "1", "support_type": "normal(auto)"})
+        entries["Metadata/project_settings.config"] = json.dumps(cfg).encode("utf-8")
+        with zipfile.ZipFile(source, "w") as z:
+            for k, v in entries.items():
+                z.writestr(k, v)
+
+        def write_cand(cwd, *, time=100.0, weight=10.0, support_type="normal(auto)", warnings=()):
+            artifact(cwd / "sliced.3mf", time=time, weight=weight, warnings=warnings)
+            with zipfile.ZipFile(cwd / "sliced.3mf") as z:
+                c_entries = {n: z.read(n) for n in z.namelist()}
+            c_cfg = json.loads(c_entries["Metadata/project_settings.config"])
+            c_cfg.update({"enable_support": "1", "support_type": support_type})
+            c_entries["Metadata/project_settings.config"] = json.dumps(c_cfg).encode("utf-8")
+            with zipfile.ZipFile(cwd / "sliced.3mf", "w") as z:
+                for k, v in c_entries.items():
+                    z.writestr(k, v)
+
+        def runner_better(args, cwd, timeout):
+            if cwd.name == "original":
+                write_cand(cwd, time=100.0, weight=10.0)
+            elif cwd.name == "layout-rotate":
+                write_cand(cwd, time=90.0, weight=9.5)
+            elif cwd.name == "support-tree":
+                write_cand(cwd, time=75.0, weight=8.0, support_type="tree(auto)")
+            else:
+                write_cand(cwd, time=110.0, weight=11.0, support_type="normal(auto)")
+            return 0, ""
+
+        r = optimize(source, self.p / "rev-out", self.p / "fake.exe", ["original"],
+                     search="full", budget=3, objective="balanced", allow_tradeoffs=False, runner=runner_better)
+        self.assertEqual(r["winner"], "layout-rotate")
+        alt = r["review_alternative"]
+        self.assertIsNotNone(alt)
+        self.assertEqual(alt["name"], "support-tree")
+        self.assertEqual(alt["group"], "support")
+        self.assertEqual(alt["profile_diff"]["support_type"], {"before": "normal(auto)", "after": "tree(auto)"})
+        self.assertEqual(alt["seconds"], 75.0)
+        self.assertEqual(alt["grams"], 8.0)
+        self.assertEqual(alt["support_grams"], 1.0)
+        self.assertEqual(alt["waste_grams"], 3.0)
+        self.assertEqual(alt["changes"], 2)
+        self.assertTrue(alt["sliced_3mf"].endswith("support-tree\\sliced.3mf") or alt["sliced_3mf"].endswith("support-tree/sliced.3mf"))
+        self.assertEqual(alt["vs_baseline"], {"time_percent": 25.0, "material_percent": 20.0})
+        self.assertEqual(alt["vs_winner"], {"time_percent": round(100 * (90.0 - 75.0) / 90.0, 2),
+                                            "material_percent": round(100 * (9.5 - 8.0) / 9.5, 2)})
+
+        # Same data with allow_tradeoffs=True -> review_alternative is None
+        r_trade = optimize(source, self.p / "rev-trade", self.p / "fake.exe", ["original"],
+                           search="full", budget=3, objective="balanced", allow_tradeoffs=True, runner=runner_better)
+        self.assertEqual(r_trade["winner"], "support-tree")
+        self.assertIsNone(r_trade["review_alternative"])
+
+        # review: yes candidate NOT strictly better than winner -> None
+        def runner_worse(args, cwd, timeout):
+            if cwd.name == "original":
+                write_cand(cwd, time=100.0, weight=10.0)
+            elif cwd.name == "layout-rotate":
+                write_cand(cwd, time=70.0, weight=7.0)
+            elif cwd.name == "support-tree":
+                write_cand(cwd, time=80.0, weight=8.0, support_type="tree(auto)")
+            else:
+                write_cand(cwd, time=110.0, weight=11.0)
+            return 0, ""
+
+        r_worse = optimize(source, self.p / "rev-worse", self.p / "fake.exe", ["original"],
+                           search="full", budget=3, objective="balanced", allow_tradeoffs=False, runner=runner_worse)
+        self.assertEqual(r_worse["winner"], "layout-rotate")
+        self.assertIsNone(r_worse["review_alternative"])
+
+        # review: yes candidate adds a new warning under warning_policy="no-new" -> None
+        def runner_warn(args, cwd, timeout):
+            if cwd.name == "original":
+                write_cand(cwd, time=100.0, weight=10.0)
+            elif cwd.name == "layout-rotate":
+                write_cand(cwd, time=90.0, weight=9.5)
+            elif cwd.name == "support-tree":
+                write_cand(cwd, time=60.0, weight=7.0, support_type="tree(auto)", warnings=("new_warn",))
+            else:
+                write_cand(cwd, time=110.0, weight=11.0)
+            return 0, ""
+
+        r_warn = optimize(source, self.p / "rev-warn", self.p / "fake.exe", ["original"],
+                          search="full", budget=3, objective="balanced", allow_tradeoffs=False,
+                          warning_policy="no-new", runner=runner_warn)
+        self.assertEqual(r_warn["winner"], "layout-rotate")
+        self.assertIsNone(r_warn["review_alternative"])
+
+        # Direct helper sanity: tie returns None
+        orig = Candidate("original", str(source), read_metrics(source))
+        same_review = Candidate("support-tree", str(source), read_metrics(source), group="support", review_required=True)
+        self.assertIsNone(select_review_alternative([orig, same_review], orig, "balanced", allow_tradeoffs=False))
 
 if __name__=="__main__":unittest.main()

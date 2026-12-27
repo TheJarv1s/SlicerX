@@ -19,7 +19,7 @@ from slicerx.receipts import OutcomeUnknownError, ReceiptConflictError, ReceiptS
 
 class ContractsTest(unittest.TestCase):
     def test_registry(self):
-        names = {"doctor", "inspect", "plan", "optimize", "execute", "verify", "diff", "jobs"}
+        names = {"doctor", "inspect", "plan", "optimize", "execute", "verify", "diff", "export-candidate", "jobs"}
         self.assertEqual(set(OPERATIONS), names)
         self.assertEqual({entry["name"] for entry in search_operations(None)}, names)
         self.assertIn("verify", [entry["name"] for entry in search_operations("verify")])

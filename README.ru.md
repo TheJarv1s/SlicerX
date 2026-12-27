@@ -3,7 +3,7 @@
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Version](https://img.shields.io/badge/Version-0.2.0-2e6e52)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.3.0-2e6e52)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/License-MIT-298C79)](LICENSE)
 
 [English](README.md) · **Русский**
@@ -44,7 +44,7 @@
 ## Requirements / Требования
 
 - Windows, Python 3.12+, [uv](https://docs.astral.sh/uv/).
-- Отдельно установленный [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer/releases), проверенная версия **2.5.4** с `--export-statistics`. Движок и пресеты не входят в пакет.
+- Отдельно установленный [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer/releases), проверенные версии **2.5.4+** и **2.5.5** с `--export-statistics`. Движок и пресеты не входят в пакет.
 - Однопластинный нативный 3MF со встроенными настройками или STL и три полных JSON-пресета.
 
 ## Установка
@@ -70,17 +70,18 @@ uv run slicerx optimize part.3mf --out comparison-01 --search full --budget 12 -
 uv run slicerx optimize part.stl --out comparison-02 --machine machine.json --process process.json --filament filament.json --search supports
 ```
 
-`--orca` или `SLICERX_ORCA` позволяют выбрать исполняемый файл. Папка результата должна быть новой. `--search`: `orientation`, `layout`, `supports`, `settings`, `full`; бюджет 1–32 ограничивает число реальных нарезок. `--objective`: `time`, `material`, `waste`, `balanced`. `--allow-tradeoffs` разрешает сравнивать варианты, затрагивающие качество; `--allow-warnings` допускает только исходные предупреждения для аналитики. По умолчанию варианты с предупреждениями не рекомендуются. Эти флаги не разрешают запуск печати.
+`--orca` или `SLICERX_ORCA` позволяют выбрать исполняемый файл. Папка результата должна быть новой. `--search`: `orientation`, `layout`, `supports`, `settings`, `full`; бюджет 1–32 ограничивает число реальных нарезок. `--objective`: `time`, `material`, `waste`, `balanced`. `--allow-tradeoffs` разрешает ранжировать варианты, затрагивающие качество; без этого флага лучший валидный `review: yes`-кандидат подсвечивается в поле `review_alternative`. `--warning-policy {no-new,strict,allow}` (по умолчанию `no-new`) управляет предупреждениями: `no-new` допускает унаследованные от baseline предупреждения, но отсекает новые; `strict` блокирует любые; `allow` (или алиас `--allow-warnings`) допускает все только для аналитики. Эти флаги не разрешают запуск печати.
 
 Результат: `report.json`, `report.md`, отдельные 3MF и логи, `best.3mf` (проверенная нарезка) и `best-project.3mf` (редактируемый проект без кэша G-code и статистики) при наличии допустимого варианта. По умолчанию CLI выводит **компактный TOON**; JSON включается через `--format json`, полный дамп профилей и хешей — через `--full`. Открывайте второй файл как проект OrcaSlicer с установленным соответствующим профилем принтера; проверяйте предупреждения о профиле. [Совместимость 3MF и оценка времени](docs/project-roundtrip.md). Коды выхода: `0` — рекомендация, `3` — сравнение без рекомендации, `2` — ошибка входа/конфликт/инфраструктура, `4` — `outcome-unknown`. `uv run slicerx inspect sliced.3mf` читает проверенную статистику.
 
 ## AXI CLI
 
-В SlicerX 0.2.0 добавлен CLI для агентов (подготовлен для каталога `axi.md`, без заявлений об официальной сертификации). Полное описание контрактов, кодов выхода, HTTP-статусов и примера PowerShell — в [docs/axi-cli.md](docs/axi-cli.md).
+В SlicerX 0.3.0 развит CLI для агентов (подготовлен для каталога `axi.md`, без заявлений об официальной сертификации). Полное описание контрактов, кодов выхода, HTTP-статусов и примера PowerShell — в [docs/axi-cli.md](docs/axi-cli.md).
 
 - Обнаружение: `slicerx` / `slicerx home`, `slicerx --version`, `slicerx doctor`, `slicerx operations [--query <term>]`, `slicerx schema <operation>`.
-- Двухфазное выполнение и квитанции: `slicerx plan ... --save-plan plan.json`, затем `slicerx execute --plan plan.json --out <new-dir> --confirm --request-id <id>` (атомарные `at-most-once`-квитанции, `--workers 1..4` для параллельной нарезки).
-- Проверка и очередь: `slicerx inspect <file>`, `slicerx verify <target> [--source <input>]`, `slicerx diff <baseline> <candidate>`, `slicerx jobs list|status|receipt`.
+- Двухфазное выполнение и квитанции: `slicerx plan ... --save-plan plan.json`, затем `slicerx execute --plan plan.json --out <new-dir> --confirm --request-id <id>` (атомарные `at-most-once`-квитанции, `--workers 1..4` для параллельной нарезки, `--warning-policy {no-new,strict,allow}`).
+- Проверка, экспорт и очередь: `slicerx inspect <file>`, `slicerx verify <target> [--source <input>]`, `slicerx diff <baseline> <candidate>`, `slicerx export-candidate <run_dir> <candidate> [--out <path.3mf>]`, `slicerx jobs list|status|receipt`.
+- Подсветка альтернатив: если `--allow-tradeoffs` выключен, а валидный `review: yes`-кандидат строго лучше победителя (или baseline), `report.json`, компактный JSON, TOON, `report.md`, MCP `slicerx_status` и REST `GET /jobs/{id}` показывают `review_alternative` с экономией и `profile_diff`; экспортировать его в редактируемый проект можно командой `slicerx export-candidate` без повторного запуска OrcaSlicer.
 - Формат вывода: по умолчанию компактный **TOON**, для JSON передавайте `--format json`, для полного ответа — `--full`.
 
 ```powershell
@@ -127,7 +128,7 @@ SlicerX не подключается к принтеру, не отправля
 
 ## Проверка и лицензия
 
-92 автономных теста; CLI, MCP и REST дополнительно проверены реальными нарезками в OrcaSlicer под Windows. CI запускает автономные тесты, а не физическую печать.
+104 автономных теста; CLI, MCP и REST дополнительно проверены реальными нарезками в OrcaSlicer под Windows. CI запускает автономные тесты, а не физическую печать.
 
 ```powershell
 uv run --no-sync python -m unittest discover -s tests -v

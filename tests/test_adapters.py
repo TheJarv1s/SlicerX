@@ -87,7 +87,21 @@ class AdaptersTest(unittest.TestCase):
         def fake_opt(source, output, exe, **kwargs):
             opt_calls.append(source)
             output.mkdir()
-            return _full_report()
+            return {
+                **_full_report(),
+                "review_alternative": {
+                    "name": "support-tree",
+                    "group": "support",
+                    "profile_diff": {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+                    "seconds": 80.0,
+                    "grams": 9.0,
+                    "support_grams": 1.0,
+                    "waste_grams": 0.5,
+                    "changes": 0,
+                    "sliced_3mf": "support-tree/sliced.3mf",
+                    "vs_baseline": {"time_percent": 20.0, "material_percent": 25.0},
+                },
+            }
 
         with patch("slicerx.jobs.optimize", side_effect=fake_opt):
             with Jobs(self.root, self.root / "orca.exe") as jobs:
@@ -164,9 +178,11 @@ class AdaptersTest(unittest.TestCase):
                     status, comp = self._http(port, "GET", f"/jobs/{job_id}")
                     self.assertEqual(status, 200)
                     self.assertNotIn("baseline_profile", comp["report"])
+                    self.assertEqual(comp["report"]["review_alternative"]["name"], "support-tree")
                     status, full = self._http(port, "GET", f"/jobs/{job_id}?full=1")
                     self.assertEqual(status, 200)
                     self.assertIn("baseline_profile", full["report"])
+                    self.assertEqual(full["report"]["review_alternative"]["name"], "support-tree")
                     # GET /jobs list compact vs full
                     status, listing = self._http(port, "GET", "/jobs")
                     self.assertEqual(status, 200)
@@ -192,6 +208,36 @@ class AdaptersTest(unittest.TestCase):
                         status, dif = self._http(port, "POST", "/diff", {"baseline": "part.3mf", "candidate": "part.3mf"})
                         self.assertEqual(status, 200)
                         self.assertEqual(dif["deltas"]["seconds"], 0)
+                    # POST /plan accepts warning_policy and rejects conflicting allow_warnings
+                    status, plan_strict = self._http(port, "POST", "/plan", {
+                        "input": "part.stl",
+                        "machine": "machine.json",
+                        "process": "process.json",
+                        "filament": "filament.json",
+                        "orientations": ["original"],
+                        "warning_policy": "strict",
+                    })
+                    self.assertEqual(status, 200)
+                    self.assertEqual(plan_strict["warning_policy"], "strict")
+                    status, _ = self._http(port, "POST", "/plan", {
+                        "input": "part.stl",
+                        "machine": "machine.json",
+                        "process": "process.json",
+                        "filament": "filament.json",
+                        "orientations": ["original"],
+                        "warning_policy": "strict",
+                        "allow_warnings": True,
+                    })
+                    self.assertEqual(status, 400)
+                    # ReceiptConflictError when warning_policy changes under same Idempotency-Key -> 409
+                    status, _ = self._http(
+                        port,
+                        "POST",
+                        "/jobs",
+                        {**submit_body, "warning_policy": "strict"},
+                        headers={"Idempotency-Key": "idem.1"},
+                    )
+                    self.assertEqual(status, 409)
                     # OutcomeUnknownError -> 409
                     with patch.object(jobs, "submit", side_effect=OutcomeUnknownError("uncertain outcome")):
                         status, err = self._http(port, "POST", "/jobs", submit_body, headers={"Idempotency-Key": "idem.unk"})
@@ -224,6 +270,22 @@ class AdaptersTest(unittest.TestCase):
             with patch.object(jobs, "status", return_value={"job_id": "a" * 32, "status": "complete", "report": _full_report()}):
                 self.assertNotIn("baseline_profile", tools["slicerx_status"]("a" * 32)["report"])
                 self.assertIn("baseline_profile", tools["slicerx_status"]("a" * 32, full=True)["report"])
+            alt = {
+                "name": "support-tree",
+                "group": "support",
+                "profile_diff": {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+                "seconds": 80.0,
+                "grams": 9.0,
+                "support_grams": 1.0,
+                "waste_grams": 0.5,
+                "changes": 0,
+                "sliced_3mf": "support-tree/sliced.3mf",
+                "vs_baseline": {"time_percent": 20.0, "material_percent": 25.0},
+            }
+            rep_with_alt = {**_full_report(), "review_alternative": alt}
+            with patch.object(jobs, "status", return_value={"job_id": "c" * 32, "status": "complete", "report": rep_with_alt}):
+                self.assertEqual(tools["slicerx_status"]("c" * 32)["report"]["review_alternative"]["name"], "support-tree")
+                self.assertEqual(tools["slicerx_status"]("c" * 32, full=True)["report"]["review_alternative"]["name"], "support-tree")
             self.assertIn("ok", tools["slicerx_doctor"]())
             plan = tools["slicerx_plan"](
                 "part.stl",
@@ -231,8 +293,20 @@ class AdaptersTest(unittest.TestCase):
                 machine="machine.json",
                 process="process.json",
                 filament="filament.json",
+                warning_policy="strict",
             )
             self.assertEqual(plan["stage1_orientations"], ["original"])
+            self.assertEqual(plan["warning_policy"], "strict")
+            with patch.object(jobs, "submit", return_value={"job_id": "b" * 32, "status": "queued"}) as mock_submit:
+                tools["slicerx_submit"](
+                    "part.stl",
+                    orientations=["original"],
+                    machine="machine.json",
+                    process="process.json",
+                    filament="filament.json",
+                    warning_policy="allow",
+                )
+                self.assertEqual(mock_submit.call_args.kwargs["warning_policy"], "allow")
             with patch.object(jobs, "verify", return_value={"ok": True}):
                 self.assertTrue(tools["slicerx_verify"]("part.3mf")["ok"])
             with patch.object(jobs, "diff", return_value={"deltas": {}}):

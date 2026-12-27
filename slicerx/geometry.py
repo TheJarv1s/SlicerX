@@ -31,7 +31,67 @@ def _compose(child,parent):
     a=columns[0]
     return tuple(columns[i][j]-a[j] for i in (1,2,3) for j in range(3))+a
 
-def inspect_geometry(path:Path):
+def _mat3_mul(a,b):
+    return tuple(sum(a[3*k+i]*b[3*j+k] for k in range(3)) for j in range(3) for i in range(3))
+
+def _mat3_inv(m):
+    a00,a10,a20,a01,a11,a21,a02,a12,a22=m
+    c00=a11*a22-a12*a21
+    c01=-(a10*a22-a12*a20)
+    c02=a10*a21-a11*a20
+    det=a00*c00+a01*c01+a02*c02
+    if not math.isfinite(det) or abs(det)<=1e-12:
+        return None
+    c10=-(a01*a22-a02*a21)
+    c11=a00*a22-a02*a20
+    c12=-(a00*a21-a01*a20)
+    c20=a01*a12-a02*a11
+    c21=-(a00*a12-a02*a10)
+    c22=a00*a11-a01*a10
+    inv_det=1.0/det
+    return (c00*inv_det,c01*inv_det,c02*inv_det,
+            c10*inv_det,c11*inv_det,c12*inv_det,
+            c20*inv_det,c21*inv_det,c22*inv_det)
+
+def _is_inplane_z_rotation(q,tol=1e-3):
+    if len(q)!=9 or not all(math.isfinite(v) for v in q):
+        return False
+    if abs(q[2])>tol or abs(q[5])>tol or abs(q[8]-1.0)>tol:
+        return False
+    if abs(q[6])>tol or abs(q[7])>tol:
+        return False
+    c0=q[0]*q[0]+q[1]*q[1]
+    c1=q[3]*q[3]+q[4]*q[4]
+    dot=q[0]*q[3]+q[1]*q[4]
+    det2=q[0]*q[4]-q[3]*q[1]
+    return (abs(c0-1.0)<=tol and abs(c1-1.0)<=tol
+            and abs(dot)<=tol and abs(det2-1.0)<=tol)
+
+def _symmetric_eigenvalues(c00,c11,c22,c01,c02,c12):
+    p1=c01*c01+c02*c02+c12*c12
+    if p1<=1e-24:
+        return tuple(max(0.0,e) for e in sorted((c00,c11,c22)))
+    q=(c00+c11+c22)/3.0
+    d00,d11,d22=c00-q,c11-q,c22-q
+    p2=d00*d00+d11*d11+d22*d22+2.0*p1
+    p=math.sqrt(p2/6.0)
+    if p<=1e-15:
+        v=max(0.0,q)
+        return (v,v,v)
+    inv_p=1.0/p
+    b00,b11,b22=d00*inv_p,d11*inv_p,d22*inv_p
+    b01,b02,b12=c01*inv_p,c02*inv_p,c12*inv_p
+    det_b=(b00*(b11*b22-b12*b12)
+           -b01*(b01*b22-b02*b12)
+           +b02*(b01*b12-b02*b11))
+    r=max(-1.0,min(1.0,det_b*0.5))
+    phi=math.acos(r)/3.0
+    e3=q+2.0*p*math.cos(phi)
+    e1=q+2.0*p*math.cos(phi+2.0*math.pi/3.0)
+    e2=3.0*q-e1-e3
+    return tuple(max(0.0,e) for e in sorted((e1,e2,e3)))
+
+def inspect_geometry(path:Path, *, require_on_bed:bool=True):
     try:
         with zipfile.ZipFile(path) as z:
             parsed={}; meshes={}; nodes=0
@@ -78,12 +138,17 @@ def inspect_geometry(path:Path):
                     vs,sig=mesh_data(name,oid,mesh);signatures.append(sig)
                     for v in vs:
                         xyz=_apply(t,v)
-                        moment[0]+=1
-                        moment[4]+=sum(q*q for q in xyz)
                         for i,q in enumerate(xyz):
                             if not math.isfinite(q):raise GeometryError("Invalid transformed vertex")
                             bounds[i]=min(bounds[i],q);bounds[3+i]=max(bounds[3+i],q)
-                            moment[i+1]+=q
+                        if moment["origin"] is None:
+                            moment["origin"]=xyz
+                        ox,oy,oz=moment["origin"]
+                        dx,dy,dz=xyz[0]-ox,xyz[1]-oy,xyz[2]-oz
+                        moment["n"]+=1
+                        moment["sx"]+=dx;moment["sy"]+=dy;moment["sz"]+=dz
+                        moment["sxx"]+=dx*dx;moment["syy"]+=dy*dy;moment["szz"]+=dz*dz
+                        moment["sxy"]+=dx*dy;moment["sxz"]+=dx*dz;moment["syz"]+=dy*dz
                 else:
                     cs=obj.find(CORE+"components")
                     if cs is None:raise GeometryError("Object has no mesh or components")
@@ -97,12 +162,26 @@ def inspect_geometry(path:Path):
             results=[]; signatures=[]
             for item in build.findall(CORE+"item"):
                 if item.get("printable","1") not in ("1","true"):continue
-                bounds=[float("inf")]*3+[-float("inf")]*3; local=[]; moment=[0,0.,0.,0.,0.]
-                traverse(name,item.attrib["objectid"],_transform(item.get("transform")),[],bounds,local,moment)
+                item_t=_transform(item.get("transform"))
+                bounds=[float("inf")]*3+[-float("inf")]*3; local=[]
+                moment={"n":0,"origin":None,"sx":0.,"sy":0.,"sz":0.,"sxx":0.,"syy":0.,"szz":0.,"sxy":0.,"sxz":0.,"syz":0.}
+                traverse(name,item.attrib["objectid"],item_t,[],bounds,local,moment)
                 if not local:raise GeometryError("No printable mesh")
-                if bounds[2]<-0.02:raise GeometryError(f"Geometry below bed: z_min={bounds[2]:.4f} mm (would cut material)")
-                n=moment[0]; shape_moment=max(0.,moment[4]/n-sum((moment[k]/n)**2 for k in (1,2,3)))
-                results.append({"bounds_mm":[round(v,5) for v in bounds],"triangles":sum(q[1] for q in local),"shape_moment":round(shape_moment,5),"mesh_signatures":sorted(local)})
+                if require_on_bed and bounds[2]<-0.02:raise GeometryError(f"Geometry below bed: z_min={bounds[2]:.4f} mm (would cut material)")
+                n=moment["n"]
+                mx,my,mz=moment["sx"]/n,moment["sy"]/n,moment["sz"]/n
+                c00=moment["sxx"]/n-mx*mx;c11=moment["syy"]/n-my*my;c22=moment["szz"]/n-mz*mz
+                c01=moment["sxy"]/n-mx*my;c02=moment["sxz"]/n-mx*mz;c12=moment["syz"]/n-my*mz
+                shape_moment=max(0.,c00+c11+c22)
+                principal_moments=[round(v,5) for v in _symmetric_eigenvalues(c00,c11,c22,c01,c02,c12)]
+                results.append({
+                    "bounds_mm":[round(v,5) for v in bounds],
+                    "triangles":sum(q[1] for q in local),
+                    "shape_moment":round(shape_moment,5),
+                    "principal_moments":principal_moments,
+                    "linear_transform":[round(v,9) for v in item_t[:9]],
+                    "mesh_signatures":sorted(local),
+                })
                 signatures.extend(local)
             if not results:raise GeometryError("No printable geometry")
             return {"objects":results,"mesh_signatures":sorted(signatures)}
@@ -118,11 +197,73 @@ ROTATIONS = {
     "x180": (1,0,0,0,-1,0,0,0,-1,0,0,0),
 }
 
-def rotate_project(source:Path, destination:Path, orientation:str, item_index:int|None=None):
+def _compute_item_bounds(z, root, items, selected_indices):
+    """Compute world-space AABBs for selected build items (vertices only)."""
+    if root.find(CORE+"resources") is None:
+        return {}
+    parsed={}
+    verts_cache={}
+    nodes=0
+    def load(name):
+        if name in parsed:return parsed[name]
+        info=z.getinfo(name)
+        if info.file_size>MAX_MODEL_XML: raise GeometryError(f"3MF geometry too large to validate: {name}")
+        raw=z.read(info)
+        if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper(): raise GeometryError("Invalid model XML")
+        r=ET.fromstring(raw)
+        if r.get("unit","millimeter")!="millimeter": raise GeometryError("Only millimeter 3MF models supported")
+        res=r.find(CORE+"resources")
+        if res is None:raise GeometryError("Missing resources")
+        objs={o.get("id"):o for o in res.findall(CORE+"object")}
+        if len(objs)!=len(res.findall(CORE+"object")): raise GeometryError("Duplicate object ID")
+        parsed[name]=objs
+        return objs
+    def get_verts(name,oid,mesh):
+        key=(name,oid)
+        if key in verts_cache:return verts_cache[key]
+        vs=mesh.find(CORE+"vertices")
+        if vs is None:raise GeometryError("Incomplete mesh")
+        vertices=[tuple(float(v.attrib[a]) for a in ("x","y","z")) for v in vs.findall(CORE+"vertex")]
+        if not vertices or not all(math.isfinite(a) for v in vertices for a in v):raise GeometryError("Invalid vertices")
+        verts_cache[key]=vertices
+        return vertices
+    def traverse(name,oid,t,stack,bounds):
+        nonlocal nodes
+        nodes+=1
+        if nodes>5000 or len(stack)>40 or (name,oid) in stack:raise GeometryError("Invalid component graph")
+        obj=load(name)[oid]
+        mesh=obj.find(CORE+"mesh")
+        if mesh is not None:
+            for v in get_verts(name,oid,mesh):
+                xyz=_apply(t,v)
+                for i,q in enumerate(xyz):
+                    if not math.isfinite(q):raise GeometryError("Invalid transformed vertex")
+                    if q<bounds[i]:bounds[i]=q
+                    if q>bounds[3+i]:bounds[3+i]=q
+        else:
+            cs=obj.find(CORE+"components")
+            if cs is None:raise GeometryError("Object has no mesh or components")
+            for c in cs.findall(CORE+"component"):
+                target=c.get(PROD+"path",name)
+                target=target.lstrip("/") if target.startswith("/") else (name if target==name else posixpath.normpath(posixpath.join(posixpath.dirname(name),target)))
+                if not target.startswith("3D/") or ".." in target.split("/"):raise GeometryError("Unsupported component path")
+                traverse(target,c.attrib["objectid"],_compose(_transform(c.get("transform")),t),stack+[(name,oid)],bounds)
+    result={}
+    for idx in selected_indices:
+        item=items[idx]
+        bounds=[float("inf")]*3+[-float("inf")]*3
+        traverse("3D/3dmodel.model",item.attrib["objectid"],_transform(item.get("transform")),[],bounds)
+        if all(math.isfinite(v) for v in bounds):
+            result[idx]=tuple(bounds)
+    return result
+
+def rotate_project(source:Path, destination:Path, orientation:str, item_index:int|None=None, *, item_bounds:list[list[float]]|None=None):
     """Change only the build-instance transforms, never child volume transforms.
 
+    Rotate each selected item in place around its XY center and ground it to
+    z_min = 0.0 so OrcaSlicer never imports an item entirely below the bed.
     Preserve the original XML formatting and namespaces, including extension
-    declarations. The Orca CLI will ground, arrange and re-slice this copy.
+    declarations. The Orca CLI will arrange and re-slice this copy.
     """
     import re
     if orientation not in ROTATIONS:raise GeometryError("Unsupported rigid project rotation")
@@ -135,9 +276,14 @@ def rotate_project(source:Path, destination:Path, orientation:str, item_index:in
                 items=build.findall(CORE+"item");s=raw.decode("utf-8-sig")
                 bounds=re.search(r"(<(?:[\w-]+:)?build\b[^>]*>)(.*?)(</(?:[\w-]+:)?build\s*>)",s,re.S)
                 if not bounds or not items:raise GeometryError("Unsupported build XML")
-                printable=[i for i,it in enumerate(items) if it.get("printable","1") in ("1","true")]
+                printable=[idx for idx,it in enumerate(items) if it.get("printable","1") in ("1","true")]
                 if item_index is not None and not 0<=item_index<len(printable):raise GeometryError("Invalid printable item index")
                 selected=set(printable if item_index is None else [printable[item_index]])
+                if item_bounds is not None and len(item_bounds)==len(printable):
+                    bounds_by_item_idx={printable[k]:tuple(item_bounds[k]) for k in range(len(printable)) if printable[k] in selected}
+                else:
+                    bounds_by_item_idx=_compute_item_bounds(z,root,items,selected)
+                rot=ROTATIONS[orientation]
                 i_tag=-1
                 def replace(m):
                     nonlocal i_tag
@@ -145,7 +291,20 @@ def rotate_project(source:Path, destination:Path, orientation:str, item_index:in
                     tag=m.group(0)
                     if i_tag not in selected:return tag
                     tm=re.search(r'\btransform\s*=\s*(["\'])(.*?)\1',tag,re.S)
-                    t=_compose(_transform(tm[2] if tm else None),ROTATIONS[orientation])
+                    t_orig=_transform(tm[2] if tm else None)
+                    t_rot=_compose(t_orig,rot)
+                    if i_tag in bounds_by_item_idx:
+                        xmin,ymin,zmin,xmax,ymax,zmax=bounds_by_item_idx[i_tag]
+                        corners=[_apply(rot,(x,y,z_v)) for x in (xmin,xmax) for y in (ymin,ymax) for z_v in (zmin,zmax)]
+                        rxmin=min(c[0] for c in corners);rxmax=max(c[0] for c in corners)
+                        rymin=min(c[1] for c in corners);rymax=max(c[1] for c in corners)
+                        rzmin=min(c[2] for c in corners)
+                        dx=(xmin+xmax)*0.5-(rxmin+rxmax)*0.5
+                        dy=(ymin+ymax)*0.5-(rymin+rymax)*0.5
+                        dz=-rzmin
+                        t=t_rot[:9]+(t_rot[9]+dx,t_rot[10]+dy,t_rot[11]+dz)
+                    else:
+                        t=t_rot[:9]+t_orig[9:]
                     value=" ".join(format(v,".15g") for v in t)
                     if tm:return tag[:tm.start()]+f'transform="{value}"'+tag[tm.end():]
                     return tag[:-2]+f' transform="{value}"/>' if tag.endswith("/>") else tag[:-1]+f' transform="{value}">'
@@ -169,6 +328,69 @@ def expected_dimensions(geometry,orientation):
     permutation=(0,2,1) if orientation in ("x90","x-90") else (2,1,0) if orientation in ("y90","y-90") else (0,1,2)
     return sorted(tuple(round(o["bounds_mm"][3+i]-o["bounds_mm"][i],3) for i in permutation) for o in geometry["objects"])
 
-def same_dimensions(base,candidate,orientation):
-    a=expected_dimensions(base,orientation);b=expected_dimensions(candidate,"original")
-    return len(a)==len(b) and all(abs(x-y)<=0.05 for p,q in zip(a,b) for x,y in zip(p,q))
+def _has_perfect_matching(adj,n):
+    match_r=[-1]*n
+    def dfs(u,seen):
+        for v in adj[u]:
+            if seen[v]:continue
+            seen[v]=True
+            if match_r[v]==-1 or dfs(match_r[v],seen):
+                match_r[v]=u
+                return True
+        return False
+    for u in range(n):
+        if not dfs(u,[False]*n):
+            return False
+    return True
+
+def _det3(m):
+    a00,a10,a20,a01,a11,a21,a02,a12,a22=m
+    return (a00*(a11*a22-a12*a21)
+            -a01*(a10*a22-a12*a20)
+            +a02*(a10*a21-a11*a20))
+
+def same_item_dimensions(base,candidate,orientations,*,allow_inplane_rotation:bool=False):
+    base_objs=base["objects"];cand_objs=candidate["objects"]
+    n=len(base_objs)
+    if n!=len(cand_objs) or len(orientations)!=n:
+        return False
+    # Never accept reflections when linear transforms are available.
+    if all("linear_transform" in o for o in base_objs) and all("linear_transform" in o for o in cand_objs):
+        if sorted(_det3(o["linear_transform"])>=0 for o in base_objs)!=sorted(_det3(o["linear_transform"])>=0 for o in cand_objs):
+            return False
+    exp=[]
+    for o,orient in zip(base_objs,orientations):
+        perm=(0,2,1) if orient in ("x90","x-90") else (2,1,0) if orient in ("y90","y-90") else (0,1,2)
+        exp.append(tuple(round(o["bounds_mm"][3+i]-o["bounds_mm"][i],3) for i in perm))
+    act=[tuple(round(o["bounds_mm"][3+i]-o["bounds_mm"][i],3) for i in range(3)) for o in cand_objs]
+    if all(abs(x-y)<=0.05 for p,q in zip(sorted(exp),sorted(act)) for x,y in zip(p,q)):
+        return True
+    if not allow_inplane_rotation:
+        return False
+    def matches(r_obj,c_obj,orient):
+        r_lin=r_obj.get("linear_transform");c_lin=c_obj.get("linear_transform")
+        if not isinstance(r_lin,(list,tuple)) or not isinstance(c_lin,(list,tuple)) or len(r_lin)!=9 or len(c_lin)!=9:
+            return False
+        if r_obj["triangles"]!=c_obj["triangles"]:
+            return False
+        if not math.isclose(float(r_obj["shape_moment"]),float(c_obj["shape_moment"]),rel_tol=1e-5,abs_tol=0.005):
+            return False
+        r_pm=r_obj.get("principal_moments");c_pm=c_obj.get("principal_moments")
+        if r_pm is not None and c_pm is not None:
+            if len(r_pm)!=3 or len(c_pm)!=3 or not all(math.isclose(p,q,rel_tol=1e-4,abs_tol=0.01) for p,q in zip(r_pm,c_pm)):
+                return False
+        z_axis=1 if orient in ("x90","x-90") else 0 if orient in ("y90","y-90") else 2
+        if abs((r_obj["bounds_mm"][3+z_axis]-r_obj["bounds_mm"][z_axis])-(c_obj["bounds_mm"][5]-c_obj["bounds_mm"][2]))>0.05:
+            return False
+        rot=IDENTITY[:9] if orient=="original" else ROTATIONS[orient][:9]
+        m_req=_mat3_mul(rot,r_lin)
+        m_inv=_mat3_inv(m_req)
+        if m_inv is None:
+            return False
+        q=_mat3_mul(c_lin,m_inv)
+        return _is_inplane_z_rotation(q,tol=1e-3)
+    adj=[[j for j in range(n) if matches(base_objs[i],cand_objs[j],orientations[i])] for i in range(n)]
+    return _has_perfect_matching(adj,n)
+
+def same_dimensions(base,candidate,orientation,*,allow_inplane_rotation:bool=False):
+    return same_item_dimensions(base,candidate,[orientation]*len(base["objects"]),allow_inplane_rotation=allow_inplane_rotation)

@@ -12,9 +12,13 @@ _OPTIONS = {
     "search": {"enum": ["orientation", "layout", "supports", "settings", "full"]},
     "budget": {"type": "integer", "minimum": 1, "maximum": 32},
     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800},
+    "warning_policy": {"enum": ["no-new", "strict", "allow"]},
     "allow_warnings": {"type": "boolean"}, "allow_tradeoffs": {"type": "boolean"},
     "machine": _PATH, "process": _PATH, "filament": _PATH,
 }
+# Legacy v0.2 plan.json mapping when warning_policy is absent:
+#   allow_warnings: true  -> warning_policy: "allow"
+#   allow_warnings: false -> warning_policy: "strict"
 _EXECUTION = {**_OPTIONS, "output": _PATH, "workers": {"type": "integer", "minimum": 1, "maximum": 4}}
 
 
@@ -34,7 +38,7 @@ OPERATIONS = {op["name"]: op for op in (
     _operation("inspect", "Inspect a model, project or sliced plate.",
                {"path": _PATH}, ["path"], ["mode", "path"]),
     _operation("plan", "Validate inputs and plan candidate slices.",
-               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices"]),
+               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices", "warning_policy"]),
     _operation("optimize", "Slice candidates and select a winner.",
                _EXECUTION, ["source", "output"], ["winner", "best_3mf", "best_project_3mf"], True),
     _operation("execute", "Execute an optimization with a local request receipt.",
@@ -44,6 +48,9 @@ OPERATIONS = {op["name"]: op for op in (
                {"target": _PATH, "source": _PATH}, ["target"], ["ok", "checks", "unverified"]),
     _operation("diff", "Compare two sliced plates.",
                {"baseline": _PATH, "candidate": _PATH}, ["baseline", "candidate"], ["profile_diff"]),
+    _operation("export-candidate", "Export a validated candidate to an editable project 3MF without re-slicing.",
+               {"run_dir": _PATH, "candidate": _PATH, "out": _PATH}, ["run_dir", "candidate"],
+               ["ok", "candidate", "output_project_3mf", "output_sha256"], True),
     _operation("jobs", "List local jobs and their status.", {}, [], ["job_id", "status"]),
 )}
 

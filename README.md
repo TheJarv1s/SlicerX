@@ -3,7 +3,7 @@
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Version](https://img.shields.io/badge/Version-0.2.0-2e6e52)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.3.0-2e6e52)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/License-MIT-298C79)](LICENSE)
 
 **English** · [Русский](README.ru.md)
@@ -38,7 +38,7 @@ Actual OrcaSlicer Preview screenshots after two new GUI slices of separate test 
 ## Requirements
 
 - Windows, Python 3.12+ and [uv](https://docs.astral.sh/uv/).
-- [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer/releases) installed separately. Live tests used **2.5.4**, with `--export-statistics` support. No Orca executable or profiles are bundled.
+- [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer/releases) installed separately. Live tests used **2.5.4+** and **2.5.5**, with `--export-statistics` support. No Orca executable or profiles are bundled.
 - STL with three complete exported JSON presets, or a supported single-plate native project 3MF with embedded settings.
 
 SlicerX is independent of OrcaSlicer and Bambu Lab. It invokes the installed slicer as a separate process.
@@ -47,7 +47,7 @@ SlicerX is independent of OrcaSlicer and Bambu Lab. It invokes the installed sli
 
 The same model and effective print profiles are sliced in a bounded set of orientations (original, X ±90/180°, Y ±90°). Every candidate is evaluated using **actual slicer statistics**: duration, total grams, model/support/prime tower/flush grams, filament changes. Projects with missing G-code, skipped geometry, out-of-bed geometry, missing filament data, changed profiles, changed mesh/paint signatures or inconsistent dimensions are rejected. For project 3MF, SlicerX changes the whole build-instance transform in a private copy, preserving the relative placement of colored components. For STL it uses native slicer rotation with mandatory grounding. There is no mesh decimation.
 
-The output directory must not exist; the input is hashed before and after the operation. Each candidate gets its own data directory and logs. A recommendation is chosen only relative to a valid baseline. Warnings are preserved, and by default no warned candidate is recommended. `--allow-warnings` is for explicitly requested analytical comparison, **not an authorization or certificate to print**.
+The output directory must not exist; the input is hashed before and after the operation. Each candidate gets its own data directory and logs. A recommendation is chosen only relative to a valid baseline. Warnings are preserved, and by default `--warning-policy no-new` allows warnings inherited from the baseline while blocking any candidate that introduces a new warning (`strict` blocks all warnings; `allow` permits all for analytical comparison). `--allow-warnings` is a compatibility alias for `--warning-policy allow`, **not an authorization or certificate to print**.
 
 The balanced objective minimizes the sum of time and total weight normalized to the original orientation. Other objectives: time, material, waste (flush + prime tower). The results are estimates, not actual elapsed print times or strength tests. A lower score can have poorer surface finish or mechanical strength; inspect the saved project in Orca before printing.
 
@@ -79,11 +79,12 @@ Output: `report.json`, `report.md`, per-orientation archives/logs, and `best.3mf
 
 ## AXI CLI
 
-SlicerX 0.2.0 ships an agent-ergonomic CLI built for shell automation (prepared for the `axi.md` community catalog; not officially certified). See [docs/axi-cli.md](docs/axi-cli.md) for exit codes, HTTP status mappings, safety guarantees, and a PowerShell workflow.
+SlicerX 0.3.0 ships an agent-ergonomic CLI built for shell automation (prepared for the `axi.md` community catalog; not officially certified). See [docs/axi-cli.md](docs/axi-cli.md) for exit codes, HTTP status mappings, safety guarantees, and a PowerShell workflow.
 
 - Discovery: `slicerx` / `slicerx home`, `slicerx --version`, `slicerx doctor`, `slicerx operations [--query <term>]`, `slicerx schema <operation>`.
-- Two-phase execution & receipts: `slicerx plan ... --save-plan plan.json`, then `slicerx execute --plan plan.json --out <new-dir> --confirm --request-id <id>` (atomic `at-most-once` receipts, `--workers 1..4` parallel slicing).
-- Inspection & queue: `slicerx inspect <file>`, `slicerx verify <target> [--source <input>]`, `slicerx diff <baseline> <candidate>`, `slicerx jobs list|status|receipt`.
+- Two-phase execution & receipts: `slicerx plan ... --save-plan plan.json`, then `slicerx execute --plan plan.json --out <new-dir> --confirm --request-id <id>` (atomic `at-most-once` receipts, `--workers 1..4` parallel slicing, `--warning-policy {no-new,strict,allow}`).
+- Inspection, export & queue: `slicerx inspect <file>`, `slicerx verify <target> [--source <input>]`, `slicerx diff <baseline> <candidate>`, `slicerx export-candidate <run_dir> <candidate> [--out <path.3mf>]`, `slicerx jobs list|status|receipt`.
+- Review alternatives: when `--allow-tradeoffs` is off and a valid `review: yes` candidate strictly beats the current winner (or baseline), `report.json`, compact JSON, TOON, `report.md`, MCP `slicerx_status`, and REST `GET /jobs/{id}` highlight `review_alternative` with savings and `profile_diff` so you can export it for GUI inspection with `slicerx export-candidate` without re-slicing.
 - Output flags: default compact **TOON**, `--format json` for raw JSON, `--full` for complete profiles/hashes/reports.
 
 ```powershell
@@ -151,4 +152,4 @@ uv run python -m unittest discover -s tests -v
 
 ## Verification & license
 
-92 offline tests cover selection, archive and geometry validation, round-trip compatibility, tuning policy, TOON/JSON formatters, AXI CLI exit codes, atomic request receipts, workspace boundaries, MCP tools, and loopback REST endpoints. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).
+104 offline tests cover selection, archive and geometry validation, rotated 3MF grounding and in-plane Z-rotation checks, warning policies (`no-new`, `strict`, `allow`), `review_alternative` highlighting, `export-candidate`, round-trip compatibility, tuning policy, TOON/JSON formatters, AXI CLI exit codes, atomic request receipts, workspace boundaries, MCP tools, and loopback REST endpoints. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).
