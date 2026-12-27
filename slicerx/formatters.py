@@ -1,0 +1,398 @@
+"""Compact summaries and TOON/JSON output formatters for SlicerX adapters."""
+from __future__ import annotations
+
+import json
+import re
+
+_SCALAR_METRIC_KEYS = (
+    "seconds",
+    "grams",
+    "model_grams",
+    "support_grams",
+    "tower_grams",
+    "flush_grams",
+    "waste_grams",
+    "changes",
+    "generator",
+    "object_count",
+)
+_CANDIDATE_METRIC_KEYS = (
+    "seconds",
+    "grams",
+    "model_grams",
+    "support_grams",
+    "tower_grams",
+    "flush_grams",
+    "waste_grams",
+    "changes",
+)
+_JOB_META_KEYS = (
+    "job_id",
+    "status",
+    "request_id",
+    "created_at",
+    "updated_at",
+    "error",
+    "replayed",
+    "output_dir",
+)
+_UNSAFE_CELL_RE = re.compile(r'[\r\n,"\\:]')
+
+
+def compact_metrics(metrics: dict) -> dict:
+    """Return a compact inspection summary without full profiles or mesh hashes."""
+    if "mode" in metrics:
+        out = {
+            k: v for k, v in metrics.items()
+            if k not in ("profile", "mesh_signatures")
+        }
+        if metrics.get("mode") == "sliced" and isinstance(metrics.get("metrics"), dict):
+            out["metrics"] = compact_metrics(metrics["metrics"])
+        if "error" in metrics and metrics["error"] is not None:
+            out["error"] = metrics["error"]
+        return out
+
+    out: dict = {}
+    for key in _SCALAR_METRIC_KEYS:
+        if key in metrics:
+            out[key] = metrics[key]
+    if "waste_grams" not in out and ("tower_grams" in metrics or "flush_grams" in metrics):
+        out["waste_grams"] = float(metrics.get("tower_grams", 0.0)) + float(metrics.get("flush_grams", 0.0))
+    if "warnings" in metrics:
+        out["warnings"] = list(metrics["warnings"] or [])
+    if "filament_ids" in metrics:
+        out["filament_ids"] = list(metrics["filament_ids"] or [])
+    geometry = metrics.get("geometry")
+    if isinstance(geometry, dict) and isinstance(geometry.get("objects"), list):
+        total = 0
+        has_int = False
+        for obj in geometry["objects"]:
+            if isinstance(obj, dict) and isinstance(obj.get("triangles"), int):
+                total += obj["triangles"]
+                has_int = True
+        if has_int:
+            out["triangles"] = total
+    if "error" in metrics and metrics["error"] is not None:
+        out["error"] = metrics["error"]
+    return out
+
+
+def _compact_candidate(candidate: dict) -> dict:
+    raw_metrics = candidate.get("metrics")
+    if isinstance(raw_metrics, dict):
+        m = raw_metrics
+    elif "seconds" in candidate:
+        m = candidate
+    else:
+        m = None
+
+    entry: dict = {
+        "name": candidate.get("name") or candidate.get("orientation"),
+        "group": candidate.get("group", "orientation"),
+    }
+    if m is not None and "seconds" in m:
+        for key in _CANDIDATE_METRIC_KEYS:
+            if key in m:
+                entry[key] = m[key]
+        if "waste_grams" not in entry and ("tower_grams" in m or "flush_grams" in m):
+            entry["waste_grams"] = float(m.get("tower_grams", 0.0)) + float(m.get("flush_grams", 0.0))
+
+    entry["profile_diff"] = dict(candidate.get("profile_diff") or {})
+    entry["review_required"] = bool(candidate.get("review_required", False))
+    entry["error"] = candidate.get("error")
+    if isinstance(m, dict) and "warnings" in m:
+        entry["warnings"] = list(m["warnings"] or [])
+    else:
+        entry["warnings"] = list(candidate.get("warnings") or [])
+    return entry
+
+
+def compact_report(report: dict) -> dict:
+    """Return a compact optimization report without full profiles or mesh hashes."""
+    status = report.get("status")
+    if not status:
+        if report.get("error"):
+            status = "failed"
+        elif report.get("winner"):
+            status = "complete"
+        else:
+            status = "no_winner"
+
+    if "saved" in report:
+        saved = report["saved"]
+    else:
+        saved = {
+            k: v for k, v in (
+                ("time_percent", report.get("time_saved_percent")),
+                ("material_percent", report.get("material_saved_percent")),
+            )
+            if v is not None
+        }
+
+    if "artifacts" in report:
+        artifacts = report["artifacts"]
+    else:
+        artifacts = {
+            "best_3mf": report.get("best_3mf"),
+            "best_project_3mf": report.get("best_project_3mf"),
+        }
+
+    out: dict = {
+        "status": status,
+        "winner": report.get("winner"),
+        "saved": saved,
+        "pareto": list(report.get("pareto") or []),
+        "artifacts": artifacts,
+        "unverified": list(report.get("unverified") or []),
+        "candidates": [_compact_candidate(c) for c in (report.get("candidates") or []) if isinstance(c, dict)],
+    }
+    for meta_key in ("request_id", "replayed"):
+        if meta_key in report:
+            out[meta_key] = report[meta_key]
+    if report.get("error") is not None:
+        out["error"] = report["error"]
+    return out
+
+
+def compact_job(job: dict) -> dict:
+    """Return a compact job status payload, preserving error text and compacting reports."""
+    out = {k: job[k] for k in _JOB_META_KEYS if k in job}
+    if isinstance(job.get("report"), dict):
+        out["report"] = compact_report(job["report"])
+    if "error" in job and job["error"] is not None:
+        out["error"] = job["error"]
+    return out
+
+
+def _prepare(data: dict, full: bool) -> dict:
+    if full or not isinstance(data, dict):
+        return data
+    if "report" in data and isinstance(data["report"], dict):
+        return compact_job(data)
+    if "candidates" in data and isinstance(data["candidates"], list):
+        return compact_report(data)
+    if "mode" in data and "metrics" in data:
+        return compact_metrics(data)
+    if "seconds" in data and ("profile" in data or "geometry" in data):
+        return compact_metrics(data)
+    if "jobs" in data and isinstance(data["jobs"], list):
+        return {**data, "jobs": [compact_job(j) if isinstance(j, dict) else j for j in data["jobs"]]}
+    return data
+
+
+def _scalar(value) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:.3f}".rstrip("0").rstrip(".") if value != int(value) else f"{value:.1f}"
+    return str(value)
+
+
+def _cell(value) -> str:
+    text = "-" if value is None else str(value)
+    text = text.replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        return "-"
+    if _UNSAFE_CELL_RE.search(text):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def _fmt_num(value, digits: int) -> str:
+    if value is None or isinstance(value, bool):
+        return "-"
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _render_block(lines: list[str], key: str, value, indent: str = "") -> None:
+    if isinstance(value, dict):
+        if not value:
+            lines.append(f"{indent}{key}: {{}}")
+            return
+        lines.append(f"{indent}{key}:")
+        for sub_k, sub_v in value.items():
+            _render_block(lines, sub_k, sub_v, indent + "  ")
+    elif isinstance(value, list):
+        if not value:
+            lines.append(f"{indent}{key}: []")
+            return
+        if all(not isinstance(item, (dict, list)) for item in value):
+            joined = ", ".join(_scalar(item) for item in value)
+            lines.append(f"{indent}{key}: {joined}")
+        else:
+            lines.append(f"{indent}{key}[{len(value)}]:")
+            for item in value:
+                if isinstance(item, dict):
+                    summary = ", ".join(f"{k}={_scalar(v)}" for k, v in item.items() if not isinstance(v, (dict, list)))
+                    lines.append(f"{indent}  - {summary}" if summary else f"{indent}  - {{}}")
+                    for k, v in item.items():
+                        if isinstance(v, (dict, list)):
+                            _render_block(lines, k, v, indent + "    ")
+                else:
+                    lines.append(f"{indent}  - {_scalar(item)}")
+    else:
+        lines.append(f"{indent}{key}: {_scalar(value)}")
+
+
+def _render_report_toon(lines: list[str], report: dict) -> None:
+    for key in ("status", "winner"):
+        if key in report:
+            lines.append(f"{key}: {_scalar(report[key])}")
+    saved = report.get("saved")
+    if isinstance(saved, dict) and saved:
+        parts = [f"{k}={_scalar(v)}" for k, v in saved.items()]
+        lines.append(f"saved: {', '.join(parts)}")
+    pareto = report.get("pareto")
+    if isinstance(pareto, list) and pareto:
+        lines.append(f"pareto: {', '.join(_scalar(p) for p in pareto)}")
+    artifacts = report.get("artifacts")
+    if isinstance(artifacts, dict):
+        shown = {k: v for k, v in artifacts.items() if v is not None}
+        if shown:
+            lines.append("artifacts:")
+            for k, v in shown.items():
+                lines.append(f"  {k}: {v}")
+    if report.get("error") is not None:
+        lines.append(f"error: {report['error']}")
+
+    candidates = report.get("candidates")
+    if isinstance(candidates, list):
+        lines.append(f"candidates[{len(candidates)}]{{name,group,sec,grams,support_g,waste_g,changes,review,status}}:")
+        for raw in candidates:
+            c = raw if "name" in raw else _compact_candidate(raw)
+            m = c.get("metrics") if isinstance(c.get("metrics"), dict) else c
+            name = c.get("name") or c.get("orientation")
+            group = c.get("group", "orientation")
+            sec = _fmt_num(m.get("seconds"), 1)
+            grams = _fmt_num(m.get("grams"), 2)
+            support_g = _fmt_num(m.get("support_grams"), 2)
+            waste_val = m.get("waste_grams")
+            if waste_val is None and ("tower_grams" in m or "flush_grams" in m):
+                waste_val = float(m.get("tower_grams", 0.0)) + float(m.get("flush_grams", 0.0))
+            waste_g = _fmt_num(waste_val, 2)
+            changes = "-" if m.get("changes") is None else str(m["changes"])
+            review = "yes" if c.get("review_required") else "no"
+            warnings = c.get("warnings") if "warnings" in c else (m.get("warnings") if isinstance(m, dict) else [])
+            if c.get("error"):
+                status = str(c["error"])
+            elif warnings:
+                status = "warn: " + "; ".join(str(w) for w in warnings)
+            else:
+                status = "ok"
+            row = ",".join([
+                _cell(name),
+                _cell(group),
+                _cell(sec),
+                _cell(grams),
+                _cell(support_g),
+                _cell(waste_g),
+                _cell(changes),
+                _cell(review),
+                _cell(status),
+            ])
+            lines.append(f"  {row}")
+
+    unverified = report.get("unverified")
+    if isinstance(unverified, list) and unverified:
+        lines.append("unverified:")
+        for item in unverified:
+            lines.append(f"  - {item}")
+
+    handled = {"status", "winner", "saved", "pareto", "artifacts", "candidates", "unverified", "error"}
+    for key, value in report.items():
+        if key not in handled:
+            _render_block(lines, key, value)
+
+
+def render_output(data: dict, fmt: str = "toon", full: bool = False) -> str:
+    """Render adapter data as TOON text or JSON."""
+    if fmt not in ("toon", "json"):
+        raise ValueError(f"Unsupported format: {fmt}")
+    payload = _prepare(data, full)
+    if fmt == "json":
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    lines: list[str] = []
+    if not isinstance(payload, dict):
+        return _scalar(payload)
+
+    next_hint = payload.get("next")
+    error_val = payload.get("error")
+    errors_list = payload.get("errors")
+
+    if isinstance(payload.get("report"), dict):
+        for key, value in payload.items():
+            if key in ("report", "next", "error", "errors"):
+                continue
+            _render_block(lines, key, value)
+        if error_val is not None:
+            lines.append(f"error: {error_val}")
+        _render_report_toon(lines, payload["report"])
+    elif "candidates" in payload and isinstance(payload["candidates"], list):
+        _render_report_toon(lines, payload)
+    else:
+        handled = {"next", "error", "errors"}
+        for key, value in payload.items():
+            if key in handled:
+                continue
+            if key == "operations" and isinstance(value, list):
+                lines.append(f"operations[{len(value)}]{{name,mutates,summary}}:")
+                for op in value:
+                    if isinstance(op, dict):
+                        row = ",".join([
+                            _cell(op.get("name")),
+                            _cell("yes" if op.get("mutates_files") else "no"),
+                            _cell(op.get("summary")),
+                        ])
+                        lines.append(f"  {row}")
+                    else:
+                        lines.append(f"  {_cell(op)}")
+            elif key == "jobs" and isinstance(value, list):
+                lines.append(f"jobs[{len(value)}]{{job_id,status,request_id,winner,error}}:")
+                for j in value:
+                    if isinstance(j, dict):
+                        rep = j.get("report") if isinstance(j.get("report"), dict) else {}
+                        row = ",".join([
+                            _cell(j.get("job_id")),
+                            _cell(j.get("status")),
+                            _cell(j.get("request_id")),
+                            _cell(rep.get("winner")),
+                            _cell(j.get("error")),
+                        ])
+                        lines.append(f"  {row}")
+                    else:
+                        lines.append(f"  {_cell(j)}")
+            elif key == "checks" and isinstance(value, list):
+                lines.append(f"checks[{len(value)}]{{name,ok,detail}}:")
+                for chk in value:
+                    if isinstance(chk, dict):
+                        detail = chk.get("error") or chk.get("skipped") or chk.get("mode") or "-"
+                        row = ",".join([
+                            _cell(chk.get("name")),
+                            _cell("true" if chk.get("ok") else "false"),
+                            _cell(detail),
+                        ])
+                        lines.append(f"  {row}")
+                    else:
+                        lines.append(f"  {_cell(chk)}")
+            else:
+                _render_block(lines, key, value)
+
+        if error_val is not None:
+            lines.append(f"error: {error_val}")
+
+    if isinstance(errors_list, list) and errors_list:
+        lines.append("errors:")
+        for item in errors_list:
+            lines.append(f"  - {item}")
+
+    if next_hint is not None:
+        lines.append(f"next: {next_hint}")
+
+    return "\n".join(lines)

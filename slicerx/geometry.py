@@ -157,6 +157,8 @@ def rotate_project(source:Path, destination:Path, orientation:str, item_index:in
                 out.writestr(i,result)
             else:
                 # The slice engine creates fresh G-code; avoid carrying a stale cache.
+                if i.filename == "Metadata/slice_info.config":
+                    continue
                 if re.fullmatch(r"Metadata/plate_\d+\.gcode(?:\.md5)?",i.filename) or re.fullmatch(r"Metadata/plate_\d+\.statistics\.json",i.filename):
                     continue
                 with z.open(i) as r,out.open(i,'w') as w:

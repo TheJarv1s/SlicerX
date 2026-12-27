@@ -45,4 +45,13 @@ Review warnings and compare effective settings; the analytical flags are not pri
 | Original, 0.20 mm | 18h 43m | 444.00 | 207.59 | 236.41 | 1107 |
 | Tree, 0.24 mm | 17h 38m | 337.58 | 211.06 | 126.52 | 814 |
 
-Savings at displayed GUI precision: 106.42 g (24.0%) and 65 minutes (5.8%). GUI vs CLI time difference remains unresolved; these are distinct estimates. The GUI supports and material use independently reproduce the CLI material improvement within 0.04 g. Project copies include G-code compatibility metadata for the GUI experiment only; the original benchmark artifacts are unchanged and neither set is certified for physical printing.
+Savings at displayed GUI precision: 106.42 g (24.0%) and 65 minutes (5.8%). A subsequent controlled experiment reproduced both times by selecting OrcaSlicer’s Bambu versus generic internal mode. See [the round-trip compatibility report](project-roundtrip.md); these are distinct engine estimates. The GUI supports and material use independently reproduce the CLI material improvement within 0.04 g. Project copies include G-code compatibility metadata for the GUI experiment only; the original benchmark artifacts are unchanged and neither set is certified for physical printing.
+
+## Matched Bambu vendor GUI recheck (after round-trip fix)
+
+| Before: original 0.20 mm | After: tree 0.24 mm |
+| --- | --- |
+| [![Real OrcaSlicer GUI baseline](assets/bbl-baseline-orca.png)](assets/bbl-baseline-orca.png) | [![Real OrcaSlicer GUI winner](assets/bbl-optimized-orca.png)](assets/bbl-optimized-orca.png) |
+| 17h 24m 29s / 444.00 g | 14h 44m 13s / 337.58 g |
+
+Both fresh GUI slices exactly match the rounded CLI estimates with the native Bambu P1S vendor installed. See [the full diagnosis and regression procedure](project-roundtrip.md). The older screenshots above are the earlier generic-mode experiment, not contradictory estimates. Neither run represents physical printing.

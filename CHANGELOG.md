@@ -1,6 +1,19 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-12-27
+
+- Add AXI-style CLI (`docs/axi-cli.md`) with compact TOON output by default, `--format json`, and `--full` expansion.
+- Add agent discovery commands: `home` (no-args default), `--version`, `doctor`, `operations [--query]`, and `schema <operation>`.
+- Add two-phase `plan --save-plan` -> `execute --confirm --request-id` workflow with atomic `at-most-once` receipts (`.slicerx-receipts`), replay, conflict (`exit 2`), and `outcome-unknown` (`exit 4`) handling.
+- Add `verify`, `diff`, `jobs` (`list`, `status`, `receipt`), and parallel candidate slicing via `--workers 1..4` while preserving deterministic plan order.
+- Expand MCP stdio server to 7 tools (`slicerx_submit`, `slicerx_status`, `slicerx_inspect`, `slicerx_doctor`, `slicerx_plan`, `slicerx_verify`, `slicerx_diff`) with compact default payloads and `full=True`.
+- Expand loopback REST API with `GET /doctor`, `GET /jobs`, `POST /plan`, `POST /verify`, `POST /diff`, `Idempotency-Key` header support (`400` on body mismatch, `409` on conflict/`outcome-unknown`), and `?full=1` on `GET /jobs`, `GET /jobs/{id}`, `POST /inspect`, `POST /jobs`.
+- Preserve embedded 3MF settings during OrcaSlicer re-import; reject protected-setting drift even in the baseline.
+- Reject embedded external post-processing commands before offline slicing.
+- Normalize missing relative-extrusion layer resets in a working copy and re-slice before ranking if an STL import first produces an incompatible project.
+- Export a cache-free editable `best-project.3mf` alongside the original sliced evidence.
+- Document and reproduce the Bambu-versus-generic estimator discrepancy; keep all native safety warnings.
+- Update `scripts/smoke_transports.py` for 7 MCP tools, compact/full payload checks, `doctor`/`plan`/`verify` endpoints, and independence from ignored development fixtures.
 
 ## [0.1.1] - 2026-12-23
 

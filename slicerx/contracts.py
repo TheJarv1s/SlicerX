@@ -1,0 +1,66 @@
+"""Discoverable contracts for local SlicerX operations."""
+from copy import deepcopy
+import re
+
+
+_REQUEST_ID = r"^[A-Za-z0-9._-]{4,64}$"
+_PATH = {"type": "string", "minLength": 1}
+_OPTIONS = {
+    "source": _PATH,
+    "orientations": {"type": "array", "items": {"enum": ["original", "x90", "x-90", "y90", "y-90", "x180"]}},
+    "objective": {"enum": ["balanced", "time", "material", "waste"]},
+    "search": {"enum": ["orientation", "layout", "supports", "settings", "full"]},
+    "budget": {"type": "integer", "minimum": 1, "maximum": 32},
+    "timeout": {"type": "integer", "minimum": 1, "maximum": 1800},
+    "allow_warnings": {"type": "boolean"}, "allow_tradeoffs": {"type": "boolean"},
+    "machine": _PATH, "process": _PATH, "filament": _PATH,
+}
+_EXECUTION = {**_OPTIONS, "output": _PATH, "workers": {"type": "integer", "minimum": 1, "maximum": 4}}
+
+
+def _operation(name, summary, properties, required, fields, mutates=False):
+    return {
+        "name": name, "summary": summary, "mutates_files": mutates,
+        "exit_codes": [0, 2, 3] if mutates else [0, 2],
+        "input_schema": {"type": "object", "properties": properties, "required": required,
+                         "additionalProperties": False},
+        "output_summary_fields": fields,
+    }
+
+
+OPERATIONS = {op["name"]: op for op in (
+    _operation("doctor", "Check Python, workspace and OrcaSlicer capabilities.",
+               {"explicit_orca": _PATH, "workspace": _PATH}, [], ["ok", "orca_version", "errors"]),
+    _operation("inspect", "Inspect a model, project or sliced plate.",
+               {"path": _PATH}, ["path"], ["mode", "path"]),
+    _operation("plan", "Validate inputs and plan candidate slices.",
+               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices"]),
+    _operation("optimize", "Slice candidates and select a winner.",
+               _EXECUTION, ["source", "output"], ["winner", "best_3mf", "best_project_3mf"], True),
+    _operation("execute", "Execute an optimization with a local request receipt.",
+               {**_EXECUTION, "request_id": {"type": "string", "pattern": _REQUEST_ID}},
+               ["source", "output", "request_id"], ["request_id", "status", "result_summary"], True),
+    _operation("verify", "Verify a run directory or project.",
+               {"target": _PATH, "source": _PATH}, ["target"], ["ok", "checks", "unverified"]),
+    _operation("diff", "Compare two sliced plates.",
+               {"baseline": _PATH, "candidate": _PATH}, ["baseline", "candidate"], ["profile_diff"]),
+    _operation("jobs", "List local jobs and their status.", {}, [], ["job_id", "status"]),
+)}
+
+
+def search_operations(query: str | None = None) -> list[dict]:
+    term = (query or "").strip().casefold()
+    return [deepcopy(op) for op in OPERATIONS.values()
+            if term in (op["name"] + " " + op["summary"]).casefold()]
+
+
+def get_operation_schema(name: str) -> dict:
+    if name not in OPERATIONS:
+        raise ValueError(f"Unknown operation: {name}")
+    return deepcopy(OPERATIONS[name])
+
+
+def validate_request_id(request_id: str) -> str:
+    if not isinstance(request_id, str) or not re.fullmatch(_REQUEST_ID, request_id):
+        raise ValueError("Invalid request ID")
+    return request_id

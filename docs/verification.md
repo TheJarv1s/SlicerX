@@ -23,7 +23,7 @@ Fixture is a local synthetic model, initially oriented upright, using the embedd
 
 Estimated time reduction 88.83%, material reduction 87.63%. The native temperature warning `bed_temperature_too_high_than_filament` was present across valid candidates, so the benchmark explicitly enabled `--allow-warnings` for analytical comparison only. Normal default policy refuses to recommend warned candidates. Do not treat the benchmark as measured physical printing or a certified ready-to-print result.
 
-Local artifacts: `runs/ams-rigid-v1/report.json`, `report.md`, `best.3mf`; generated artifacts are intentionally excluded from Git. The local smoke script `scripts/smoke_transports.py` uses that run and `probe/synthetic-upright.3mf` created in development. It is an opt-in integration script, not part of the portable unit-test corpus.
+Local artifacts: `runs/ams-rigid-v1/report.json`, `report.md`, `best.3mf`; generated artifacts are intentionally excluded from Git. At release 0.1.0, the smoke script depended on those development outputs. The unreleased update instead runs from an explicit native project or exported profiles; see [portable smoke test instructions](project-roundtrip.md). It is an opt-in real-engine integration test, not part of the offline unit-test corpus.
 
 ## Additional failures caught
 - With legacy CLI rotation applied to a multi-volume project, individual component positions shifted. Corrected by changing the 3MF build-instance transform instead. Rotation + grounding verified on real slices.
@@ -32,4 +32,4 @@ Local artifacts: `runs/ams-rigid-v1/report.json`, `report.md`, `best.3mf`; gener
 - The upstream multicolor test file sliced with four filaments and 307 changes in its original orientation; two rotated candidates failed Orca's empty-first-layer validation. SlicerX keeps the errors and does not rank failed candidates.
 
 ## Remaining acceptance work
-Real physical print and surface/strength testing, GUI vs CLI parity across representative models, multi-plate support, reproducible public fixture build and physical-print validation. The expanded search is covered in verification-expanded.md.
+Real physical print and surface/strength testing, GUI re-slice verification across representative models, multi-plate support and physical-print validation. The generic-versus-Bambu estimate discrepancy on Gothic Castle has been reproduced; see [round-trip report](project-roundtrip.md). The expanded search is covered in verification-expanded.md.

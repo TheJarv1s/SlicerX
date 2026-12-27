@@ -119,5 +119,51 @@
     ],
     "time_difference_vs_cli_unresolved": true,
     "physical_print_performed": false
+  },
+  "roundtrip_recheck": {
+    "engine": "OrcaSlicer 2.5.4",
+    "cli_bambu_mode": {
+      "normal": {
+        "seconds": 62669.705,
+        "grams": 443.9963,
+        "layers": 1107,
+        "supports_g": 236.4068
+      },
+      "tree_024": {
+        "seconds": 53053.391,
+        "grams": 337.5787,
+        "layers": 814,
+        "supports_g": 126.5179
+      }
+    },
+    "diagnostic_generic_mode": {
+      "normal": {
+        "seconds": 67403.759,
+        "grams": 443.9963
+      },
+      "tree_024": {
+        "seconds": 63474.393,
+        "grams": 337.5787
+      }
+    },
+    "desktop_bambu_vendor_gui": {
+      "normal": {
+        "seconds_displayed_in_gcode": 62669,
+        "grams_displayed": 444.0,
+        "layers": 1107,
+        "screenshot": "assets/bbl-baseline-orca.png"
+      },
+      "tree_024": {
+        "seconds_displayed_in_gcode": 53053,
+        "grams_displayed": 337.58,
+        "layers": 814,
+        "screenshot": "assets/bbl-optimized-orca.png"
+      }
+    },
+    "all_six_candidates_valid": true,
+    "winner_reopened_identical_metrics": true,
+    "source_unchanged": true,
+    "physical_print_performed": false,
+    "warning": "bed_temperature_too_high_than_filament [level 3]"
   }
 }

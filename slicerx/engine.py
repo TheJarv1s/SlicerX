@@ -10,11 +10,13 @@ import subprocess
 import struct
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 from xml.etree import ElementTree as ET
 from .geometry import inspect_geometry, GeometryError, rotate_project, same_dimensions
+from .project import project_config, normalized_config, prepare_project, write_project, validate_offline_config
 
 ORIENTATIONS = {
     "original": (), "x90": ("--rotate-x", "90"), "x-90": ("--rotate-x", "-90"),
@@ -23,6 +25,10 @@ ORIENTATIONS = {
 MAX_METADATA = 24 * 1024 * 1024
 MAX_INPUT = 512 * 1024 * 1024
 OBJECTIVES = {"balanced", "time", "material", "waste"}
+SCRIPT_KEYS = ("before_layer_change_gcode","layer_change_gcode","machine_start_gcode","machine_end_gcode","change_filament_gcode")
+
+def _script_digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest() if isinstance(value,str) else None
 
 class SliceError(RuntimeError):
     pass
@@ -113,7 +119,8 @@ def read_metrics(path: Path) -> Metrics:
             components={name:sum(_number(f[name]["weight"],name) for f in filaments)
                         for name in ("model","support","prime_tower","flush")}
             cfg=json.loads(_read(z,"Metadata/project_settings.config"))
-            profile={k:cfg.get(k) for k in ("printer_model","printer_settings_id","print_settings_id","nozzle_diameter","curr_bed_type","filament_settings_id","filament_type","filament_colour","layer_height","initial_layer_print_height","wall_loops","top_shell_layers","bottom_shell_layers","top_shell_thickness","bottom_shell_thickness","sparse_infill_density","sparse_infill_pattern","enable_support","support_type","support_style","support_on_build_plate_only","support_threshold_angle","support_top_z_distance","support_bottom_z_distance","support_interface_top_layers","support_interface_bottom_layers","support_filament","support_interface_filament","enable_prime_tower","flush_into_infill","flush_into_support","flush_multiplier","print_sequence","fuzzy_skin","fuzzy_skin_thickness","fuzzy_skin_point_distance","seam_position","outer_wall_speed","inner_wall_speed","travel_speed","nozzle_temperature","textured_plate_temp","bed_temperature","scale")}
+            profile={k:cfg.get(k) for k in ("printer_model","printer_settings_id","print_settings_id","nozzle_diameter","curr_bed_type","filament_settings_id","filament_type","filament_colour","layer_height","initial_layer_print_height","wall_loops","top_shell_layers","bottom_shell_layers","top_shell_thickness","bottom_shell_thickness","sparse_infill_density","sparse_infill_pattern","enable_support","support_type","support_style","support_on_build_plate_only","support_threshold_angle","support_top_z_distance","support_bottom_z_distance","support_interface_top_layers","support_interface_bottom_layers","support_filament","support_interface_filament","enable_prime_tower","flush_into_infill","flush_into_support","flush_multiplier","print_sequence","fuzzy_skin","fuzzy_skin_thickness","fuzzy_skin_point_distance","seam_position","outer_wall_speed","inner_wall_speed","travel_speed","nozzle_temperature","textured_plate_temp","bed_temperature","scale","gcode_flavor","use_relative_e_distances")}
+            profile.update({k+"_sha256":_script_digest(cfg.get(k)) for k in SCRIPT_KEYS})
             if not profile["printer_model"] or not profile["curr_bed_type"] or not profile["filament_type"]:
                 raise SliceError("Effective printer, bed or filament configuration missing")
             if "Metadata/model_settings.config" in names:
@@ -186,6 +193,41 @@ def run_slicer(args,cwd,timeout):
     except OSError as e:
         return -2,str(e)
 
+def _slice_candidate(args, work, timeout, runner, exe):
+    """Slice and tag native output; if a reset is needed, re-slice before ranking."""
+    target=work/"sliced.3mf"
+    code,log=runner(args,work,timeout)
+    (work/"slicer.log").write_text(log,encoding="utf-8")
+    if code!=0: raise SliceError(f"OrcaSlicer exit {code}; see slicer.log")
+    if not target.is_file(): raise SliceError("Slicer exited without requested artifact")
+    cfg=project_config(target); normalized,reset=normalized_config(cfg)
+    if reset:
+        # Never change effective settings while keeping stale G-code/statistics.
+        # Re-import a locked project, keeping the already chosen placement.
+        repair=work/"compatibility";repair.mkdir();(repair/"data").mkdir()
+        original=work/"native-unadjusted.3mf";target.rename(original)
+        prepared=repair/"input.3mf";write_project(original,prepared,normalized,strip_slice=True)
+        code,log=runner(build_command(exe,prepared,repair,"original",None,None,None,arrange="keep",timeout=timeout),repair,timeout)
+        (repair/"slicer.log").write_text(log,encoding="utf-8")
+        if code!=0:raise SliceError(f"Compatibility re-slice failed ({code}); see compatibility/slicer.log")
+        adjusted=repair/"sliced.3mf"
+        if not adjusted.is_file():raise SliceError("Compatibility re-slice returned no artifact")
+        cfg=project_config(adjusted); normalized,reset=normalized_config(cfg)
+        if reset:raise SliceError("Engine did not retain relative-extrusion reset")
+        # Ensure the compatibility pass is not mistaken for an optimization.
+        a,b=read_metrics(original),read_metrics(adjusted)
+        from .tuning import _equal, same_rigid_shape
+        if (a.object_count,a.filament_ids,a.geometry["mesh_signatures"])!=(b.object_count,b.filament_ids,b.geometry["mesh_signatures"]) or not same_rigid_shape(a.geometry,b.geometry) or not same_dimensions(a.geometry,b.geometry,"original"):
+            raise SliceError("Compatibility re-slice changed geometry or colors")
+        for k,v in a.profile.items():
+            if k=="before_layer_change_gcode_sha256":continue
+            if not _equal(v,b.profile.get(k),k):raise SliceError(f"Compatibility re-slice changed {k}")
+        write_project(adjusted,target,normalized,strip_slice=False)
+    elif normalized!=cfg:
+        # Difference-list metadata only. Generated G-code/statistics stay intact.
+        tagged=work/"sliced-tagged.3mf";write_project(target,tagged,normalized,strip_slice=False);tagged.replace(target)
+    return read_metrics(target)
+
 def _hash(path):
     with path.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
 
@@ -197,6 +239,7 @@ def binary_stl_triangle_count(source):
     return count if source.stat().st_size==84+50*count else None
 
 def _validate_input(source):
+    if source.suffix.lower() not in {".stl", ".3mf"}: raise ValueError("Unsupported input extension")
     if not source.is_file(): raise FileNotFoundError(source)
     if not 0<source.stat().st_size<=MAX_INPUT: raise ValueError("Input file size outside supported range (512 MiB)")
     if source.suffix.lower()==".3mf":
@@ -205,6 +248,7 @@ def _validate_input(source):
                 if "Metadata/project_settings.config" not in z.namelist():
                     raise ValueError("3MF must be saved as native Orca/Bambu project with embedded settings")
                 cfg=json.loads(_read(z,"Metadata/project_settings.config"))
+                validate_offline_config(cfg)
                 if not cfg.get("printer_model") or not cfg.get("filament_type"):
                     raise ValueError("3MF has no printer/filament settings")
                 if len(z.namelist())>10000 or len(z.namelist())!=len(set(z.namelist())) or sum(x.file_size for x in z.infolist())>2*1024**3:
@@ -228,51 +272,108 @@ def _save_report(directory, report):
     rows.append("\nInput unchanged. Orientation may change strength/surface quality; inspect the result in Orca before printing. Warnings are never silently discarded. Settings marked REVIEW need explicit approval to rank. Pareto options: "+", ".join(report.get("pareto",[]))+".")
     (directory/"report.md").write_text("\n".join(rows)+"\n",encoding="utf-8")
 
-def optimize(source,output,exe,orientations=None,objective="balanced",machine=None,process=None,filament=None,
-             timeout=180,allow_warnings=False,runner:Callable=run_slicer,search="orientation",budget=18,allow_tradeoffs=False):
-    source,output,exe=map(lambda x:Path(x).resolve(),(source,output,exe))
-    from .tuning import SEARCH_MODES, plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
+def build_plan(source, orientations=None, objective="balanced", machine=None, process=None, filament=None,
+               timeout=180, allow_warnings=False, search="orientation", budget=18, allow_tradeoffs=False) -> dict:
+    from .tuning import SEARCH_MODES
+    source = Path(source).resolve()
     _validate_input(source)
-    if search not in SEARCH_MODES or not isinstance(budget,int) or isinstance(budget,bool) or not 1<=budget<=32 or not isinstance(allow_tradeoffs,bool):raise ValueError("Invalid search options")
-    if objective not in OBJECTIVES: raise ValueError("Invalid objective")
-    if not 1<=timeout<=1800: raise ValueError("Timeout must be 1..1800 seconds")
-    order=list(dict.fromkeys(["original",*(orientations or ORIENTATIONS)]))
-    if any(o not in ORIENTATIONS for o in order): raise ValueError("Invalid orientation")
-    order=order[:budget if search=="orientation" else max(1,min(6,budget//2))]
+    if not isinstance(search, str) or search not in SEARCH_MODES:
+        raise ValueError("Invalid search mode")
+    if type(budget) is not int or not 1 <= budget <= 32:
+        raise ValueError("Invalid search budget")
+    if not isinstance(objective, str) or objective not in OBJECTIVES:
+        raise ValueError("Invalid objective")
+    if type(timeout) is not int or not 1 <= timeout <= 1800:
+        raise ValueError("Timeout must be 1..1800 seconds")
+    if type(allow_warnings) is not bool or type(allow_tradeoffs) is not bool:
+        raise ValueError("Invalid ranking flags")
+    if orientations is not None and (not isinstance(orientations, (list, tuple))
+                                    or any(not isinstance(o, str) or o not in ORIENTATIONS for o in orientations)):
+        raise ValueError("Invalid orientations")
+    order = list(dict.fromkeys(["original", *(orientations or ORIENTATIONS)]))
+    limit = budget if search == "orientation" else max(1, min(6, budget // 2))
+    order = order[:limit]
+    profiles = {}
     if source.suffix.lower()==".stl":
         _profile_args(machine,process,filament)
-        for f in (machine,process,filament):
-            if not Path(f).is_file(): raise FileNotFoundError(f)
+        for label,f in zip(("machine","process","filament"),(machine,process,filament)):
+            profile_path=Path(f)
+            if not profile_path.is_file(): raise FileNotFoundError(f)
+            if profile_path.stat().st_size>MAX_METADATA:raise ValueError("Exported profile too large")
+            data = profile_path.read_bytes()
+            validate_offline_config(json.loads(data.decode("utf-8-sig")))
+            profiles[label] = hashlib.sha256(data).hexdigest()
     elif any((machine,process,filament)): raise ValueError("Do not override embedded project profiles")
-    if output.exists(): raise FileExistsError(f"Output directory already exists: {output}")
-    before=_hash(source)
-    output.mkdir(parents=True,exist_ok=False)
+    params = {"stage1_orientations": order, "search": search, "budget": budget, "objective": objective,
+              "timeout": timeout, "allow_warnings": allow_warnings, "allow_tradeoffs": allow_tradeoffs}
+    digest = hashlib.sha256(json.dumps({**params, "profiles": profiles}, sort_keys=True).encode()).hexdigest()
+    return {**params, "input": str(source), "input_sha256": _hash(source), "params_sha256": digest,
+            "max_slices": len(order) if search == "orientation" else budget}
+
+
+def _evaluate_ordered(evaluate, items, workers):
+    if workers == 1 or len(items) < 2:
+        return [evaluate(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(evaluate, items))
+
+
+def optimize(source,output,exe,orientations=None,objective="balanced",machine=None,process=None,filament=None,
+             timeout=180,allow_warnings=False,runner:Callable=run_slicer,search="orientation",budget=18,allow_tradeoffs=False,workers: int=1,*,_expected_plan=None):
+    source,output,exe=map(lambda x:Path(x).resolve(),(source,output,exe))
+    from .tuning import plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
+    if type(workers) is not int or not 1 <= workers <= 4:
+        raise ValueError("Workers must be an integer from 1 to 4")
+    def checked_plan():
+        plan = build_plan(source, orientations, objective, machine, process, filament, timeout,
+                          allow_warnings, search, budget, allow_tradeoffs)
+        if _expected_plan is not None and (plan["input_sha256"], plan["params_sha256"]) != _expected_plan:
+            raise SliceError("Input or optimization parameters differ from the submitted plan")
+        return plan
+
+    plan = checked_plan()
+    order = plan["stage1_orientations"]
+    before = plan["input_sha256"]
+    output.mkdir(parents=True, exist_ok=False)
     candidates=[]
     base=None
-    for o in order:
+    prepared_source=source
+    expected_profile=None
+    input_reset=False
+    if source.suffix.lower()==".3mf":
+        prepared_source=output/"prepared-input.3mf"
+        expected_profile,input_reset=prepare_project(source,prepared_source)
+    def evaluate_orientation(o):
         work=output/o;work.mkdir()
         (work/"data").mkdir()
         begin=time.monotonic(); metrics=None;err=None
         target=work/"sliced.3mf"
         try:
-            candidate_source=source
+            candidate_source=prepared_source
             if source.suffix.lower()==".3mf" and o!="original":
                 candidate_source=work/"rotated-input.3mf"
-                rotate_project(source,candidate_source,o)
+                rotate_project(prepared_source,candidate_source,o)
             args=build_command(exe,candidate_source,work,o,machine,process,filament,timeout=timeout)
-            code,log=runner(args,work,timeout)
-            (work/"slicer.log").write_text(log,encoding="utf-8")
-            if code!=0: raise SliceError(f"OrcaSlicer exit {code}; see slicer.log")
-            if not target.is_file(): raise SliceError("Slicer exited without requested artifact")
-            metrics=read_metrics(target)
-            if o=="original": base=metrics
-            elif base is None: raise SliceError("No valid baseline for comparison")
-            elif (metrics.object_count,metrics.filament_ids,metrics.profile,metrics.generator,metrics.geometry["mesh_signatures"])!=(base.object_count,base.filament_ids,base.profile,base.generator,base.geometry["mesh_signatures"]):
+            metrics=_slice_candidate(args,work,timeout,runner,exe)
+            if expected_profile is not None:
+                from .tuning import _equal
+                for k,v in metrics.profile.items():
+                    source_key=k.removesuffix("_sha256") if k.removesuffix("_sha256") in SCRIPT_KEYS else k
+                    if source_key not in expected_profile or expected_profile[source_key] is None:continue
+                    expected=_script_digest(expected_profile[source_key]) if source_key in SCRIPT_KEYS else expected_profile[source_key]
+                    if not _equal(expected,v,k):
+                        raise SliceError(f"Embedded profile changed {k}: wanted {expected!r}, got {v!r}")
+            if o!="original" and (metrics.object_count,metrics.filament_ids,metrics.profile,metrics.generator,metrics.geometry["mesh_signatures"])!=(base.object_count,base.filament_ids,base.profile,base.generator,base.geometry["mesh_signatures"]):
                 raise SliceError("Candidate changed object count, used filaments, effective profile, mesh/paint signature or engine")
-            elif not same_dimensions(base.geometry,metrics.geometry,o) or not same_rigid_shape(base.geometry,metrics.geometry):
+            elif o!="original" and (not same_dimensions(base.geometry,metrics.geometry,o) or not same_rigid_shape(base.geometry,metrics.geometry)):
                 raise SliceError("Candidate dimensions changed beyond the requested rigid rotation")
-        except (SliceError,GeometryError,OSError) as exc: err=str(exc)
-        candidates.append(Candidate(o,str(target),metrics,err,round(time.monotonic()-begin,3)))
+        except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc: err=str(exc)
+        return Candidate(o,str(target),metrics,err,round(time.monotonic()-begin,3))
+    original = evaluate_orientation("original")
+    candidates.append(original)
+    if not original.error:
+        base = original.metrics
+        candidates.extend(_evaluate_ordered(evaluate_orientation, order[1:], workers))
     if search!="orientation" and len(candidates)<budget:
         # Explore from the best measured orientation, even if it carries a
         # warning (warning policy still controls the final recommendation).
@@ -288,16 +389,13 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
                         candidate_source=work/"rotated-input.3mf"
                         rotate_project(Path(anchor.path),candidate_source,v.orientation,v.item_index)
                     args=build_command(exe,candidate_source,work,"original",None,None,None,arrange=v.arrange,overrides=v.overrides,timeout=timeout)
-                    code,log=runner(args,work,timeout);(work/"slicer.log").write_text(log,encoding="utf-8")
-                    if code!=0:raise SliceError(f"OrcaSlicer exit {code}; see slicer.log")
-                    if not target.is_file():raise SliceError("Slicer exited without requested artifact")
-                    metrics=read_metrics(target);validate_variant(anchor.metrics,metrics,v)
-                except (SliceError,GeometryError,OSError) as exc:err=str(exc)
-                candidates.append(Candidate(v.name,str(target),metrics,err,round(time.monotonic()-begin,3),v.group,v.review_required,v.overrides,anchor.orientation))
+                    metrics=_slice_candidate(args,work,timeout,runner,exe);validate_variant(anchor.metrics,metrics,v)
+                except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc:err=str(exc)
+                return Candidate(v.name,str(target),metrics,err,round(time.monotonic()-begin,3),v.group,v.review_required,v.overrides,anchor.orientation)
             remaining=budget-len(candidates)
             reserve=1 if search=="full" and remaining>=4 else 0
             planned=plan_variants(anchor.metrics,search,remaining)
-            for v in planned[:remaining-reserve]:evaluate(v)
+            candidates.extend(_evaluate_ordered(evaluate, planned[:remaining-reserve], workers))
             if reserve and len(candidates)<budget:
                 def score(c):
                     m=c.metrics
@@ -309,16 +407,27 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
                 settings=[c for c in candidates if c.group=="settings" and c.metrics and not c.error]
                 if supports and settings:
                     a=min(supports,key=score);b=min(settings,key=score)
-                    evaluate(Variant("combined-support-settings","combined",overrides={**a.overrides,**b.overrides},review_required=True))
-                elif len(planned)>remaining-reserve:evaluate(planned[remaining-reserve])
-    if _hash(source)!=before:
+                    candidates.append(evaluate(Variant("combined-support-settings","combined",overrides={**a.overrides,**b.overrides},review_required=True)))
+                elif len(planned)>remaining-reserve:candidates.append(evaluate(planned[remaining-reserve]))
+    if _expected_plan is not None:
+        checked_plan()
+    elif _hash(source)!=before:
         raise SliceError("Input was modified during comparison; refusing to publish a winner")
     winner=select_winner(candidates,objective,allow_warnings,allow_tradeoffs)
-    if winner: shutil.copyfile(winner.path,output/"best.3mf")
-    report={"schema":2,"input":str(source),"input_sha256":before,"slicer":str(exe),"objective":objective,
+    if winner:
+        shutil.copyfile(winner.path,output/"best.3mf")
+        # A separate editable project avoids the standalone G-code viewer and
+        # forces a fresh GUI slice. The analytical winner retains its statistics.
+        write_project(Path(winner.path),output/"best-project.3mf",project_config(Path(winner.path)),strip_slice=True)
+    baseline_profile = base.profile if base else {}
+    report={"schema":3,"baseline_profile":baseline_profile,"unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),"objective":objective,
             "allow_warnings":allow_warnings,"allow_tradeoffs":allow_tradeoffs,"search":search,"budget":budget,"pareto":pareto(candidates,allow_warnings,allow_tradeoffs),"winner":winner.orientation if winner else None,
             "best_3mf":str(output/"best.3mf") if winner else None,
-            "candidates":[asdict(c) for c in candidates]}
+            "best_project_3mf":str(output/"best-project.3mf") if winner else None,
+            "estimate_scope":"OrcaSlicer CLI estimate; match the installed GUI printer vendor before comparing times; not a measured print",
+            "project_compatibility":{"input_reset_added":input_reset,"resliced_candidates":[c.orientation for c in candidates if (output/c.orientation/"compatibility").is_dir()]},
+            "candidates":[{**asdict(c), "profile_diff": _profile_diff(baseline_profile,c.metrics.profile) if c.metrics and base else {},
+                           "geometry_verified": c.metrics is not None and not c.error} for c in candidates]}
     if base:
         source_count=binary_stl_triangle_count(source)
         report["source_triangles"]=source_count
@@ -329,3 +438,111 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
         report["material_saved_percent"]=round(100*(base.grams-winner.metrics.grams)/base.grams,2)
     _save_report(output,report)
     return report
+
+
+UNVERIFIED = ("physical_adhesion", "surface_finish", "overhang_quality", "structural_strength")
+
+
+def _profile_diff(before, after):
+    return {key: {"before": before.get(key), "after": after.get(key)}
+            for key in sorted(before.keys() | after.keys())
+            if key not in before or key not in after or before[key] != after[key]}
+
+
+def inspect_source(path: Path) -> dict:
+    path = Path(path)
+    _validate_input(path)
+    if path.suffix.lower() == ".stl":
+        return {"mode": "stl_preflight", "path": str(path), "size_bytes": path.stat().st_size,
+                "triangles": binary_stl_triangle_count(path)}
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        sliced = any(re.fullmatch(r"Metadata/plate_\d+\.(gcode|statistics\.json)", name) for name in names)
+        if not sliced and "Metadata/slice_info.config" in names:
+            raw = _read(archive, "Metadata/slice_info.config")
+            if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                raise SliceError("Invalid slice XML")
+            try:
+                sliced = bool(ET.fromstring(raw).findall("plate"))
+            except ET.ParseError:
+                sliced = True
+    if sliced:
+        return {"mode": "sliced", "path": str(path), "metrics": asdict(read_metrics(path))}
+    cfg = project_config(path)
+    objects = inspect_geometry(path)["objects"]
+    return {"mode": "project_preflight", "path": str(path), "printer_model": cfg["printer_model"],
+            "filament_type": cfg["filament_type"], "filament_colour": cfg.get("filament_colour"),
+            "object_count": len(objects), "triangles": sum(obj["triangles"] for obj in objects),
+            "has_post_process": False}
+
+
+def verify_target(target: Path, source: Path | None = None, *, check_report_source=True) -> dict:
+    target = Path(target)
+    checks = []
+
+    def check(name, operation):
+        try:
+            value = operation()
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
+            checks.append({"name": name, "ok": False, "error": str(exc)})
+            return None
+        checks.append({"name": name, "ok": True})
+        return value
+
+    def child(name):
+        path = target / name
+        if not path.resolve().is_relative_to(target.resolve()):
+            raise ValueError("Artifact outside run directory")
+        return path
+
+    if target.is_dir():
+        def read_report():
+            report = json.loads(child("report.json").read_text(encoding="utf-8"))
+            if not isinstance(report, dict) or not re.fullmatch(r"[a-fA-F0-9]{64}", report.get("input_sha256", "")):
+                raise ValueError("Invalid run report")
+            return report
+        report = check("report", read_report)
+        def verify_slice():
+            path = child("best.3mf")
+            _validate_input(path)
+            return read_metrics(path)
+        check("best_3mf", verify_slice)
+        def verify_project():
+            path = child("best-project.3mf")
+            info = inspect_source(path)
+            if info["mode"] != "project_preflight":
+                raise ValueError("Editable project contains slice data")
+            if project_config(path) != project_config(child("best.3mf")):
+                raise ValueError("Editable project settings differ from winner")
+        check("best_project_3mf", verify_project)
+        if report is not None:
+            def verify_source():
+                path = Path(source if source is not None else report["input"])
+                if source is None and not path.is_file():
+                    return False
+                if _hash(path) != report["input_sha256"]:
+                    raise ValueError("Input hash mismatch")
+                return True
+            if source is not None or (check_report_source and report.get("input")):
+                if check("input_sha256", verify_source) is False:
+                    checks[-1]["skipped"] = "Source unavailable"
+    else:
+        def verify_file():
+            if target.suffix.lower() != ".3mf":
+                raise ValueError("Expected a 3MF artifact or run directory")
+            return inspect_source(target)["mode"]
+        mode = check("artifact", verify_file)
+        if mode:
+            checks[-1]["mode"] = mode
+    return {"ok": all(c["ok"] for c in checks), "target": str(target), "checks": checks,
+            "unverified": list(UNVERIFIED)}
+
+
+def diff_slices(baseline: Path, candidate: Path) -> dict:
+    a, b = read_metrics(Path(baseline)), read_metrics(Path(candidate))
+    keys = ("seconds", "grams", "model_grams", "support_grams", "flush_grams",
+            "tower_grams", "waste_grams", "changes")
+    return {"deltas": {key: getattr(b, key) - getattr(a, key) for key in keys},
+            "warnings_added": sorted(set(b.warnings) - set(a.warnings)),
+            "warnings_removed": sorted(set(a.warnings) - set(b.warnings)),
+            "profile_diff": _profile_diff(a.profile, b.profile)}

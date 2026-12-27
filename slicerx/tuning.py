@@ -57,10 +57,11 @@ def plan_variants(base,search,budget):
 
 def _equal(a,b,key=None):
     if a==b:return True
-    if key=='nozzle_temperature' and isinstance(a,list) and isinstance(b,list) and a and b:
-        # Orca expands a uniform value across installed flow variants on 3MF
-        # re-import. Permit only identical repeated values, never a new value.
-        return all(_equal(x,a[0]) for x in a+b)
+    if key in {'nozzle_temperature','outer_wall_speed','inner_wall_speed','travel_speed'}:
+        # Orca expands scalar/uniform settings across installed flow variants.
+        # Allow identical repetitions only; never equate a different value.
+        aa=a if isinstance(a,list) else [a];bb=b if isinstance(b,list) else [b]
+        if aa and bb and all(_equal(x,aa[0]) for x in aa+bb):return True
     if isinstance(a,list) or isinstance(b,list):return False
     try:return math.isclose(float(a),float(b),rel_tol=0,abs_tol=1e-8)
     except (ValueError,TypeError):return str(a)==str(b)
