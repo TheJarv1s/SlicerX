@@ -173,8 +173,11 @@ def compact_report(report: dict) -> dict:
                 "seconds",
                 "grams",
                 "support_grams",
+                "flush_grams",
                 "waste_grams",
+                "waste_saved_percent",
                 "changes",
+                "note",
                 "sliced_3mf",
                 "vs_baseline",
                 "vs_winner",
@@ -304,19 +307,27 @@ def _render_orientation_ranking_toon(lines: list[str], ranking: dict) -> None:
     entries = ranking.get("orientations")
     if not isinstance(entries, list) or not entries:
         return
-    lines.append(
-        f"orientation_ranking[{len(entries)}]{{orientation,score,bottom_mm2,overhang,z_mm,footprint}}:"
-    )
+    is_mc = bool(ranking.get("is_multicolor"))
+    if is_mc:
+        lines.append(
+            f"orientation_ranking[{len(entries)}]{{orientation,score,bottom_mm2,overhang,z_mm,footprint,mc_slices}}:"
+        )
+    else:
+        lines.append(
+            f"orientation_ranking[{len(entries)}]{{orientation,score,bottom_mm2,overhang,z_mm,footprint}}:"
+        )
     for e in entries:
-        row = ",".join([
+        cols = [
             _cell(e.get("orientation")),
             _cell(_fmt_num(e.get("score"), 4)),
             _cell(_fmt_num(e.get("bottom_contact_area_mm2"), 1)),
             _cell(_fmt_num(e.get("overhang_area_ratio"), 4)),
             _cell(_fmt_num(e.get("z_height_mm"), 1)),
             _cell(_fmt_num(e.get("footprint_ratio"), 4)),
-        ])
-        lines.append(f"  {row}")
+        ]
+        if is_mc:
+            cols.append(_cell(e.get("multicolor_slices")))
+        lines.append(f"  {','.join(cols)}")
 
 
 def _render_report_toon(lines: list[str], report: dict) -> None:
@@ -357,11 +368,15 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         vs_w = alt.get("vs_winner")
         if isinstance(vs_w, dict):
             segments.append(f"vs_winner: time={_scalar(vs_w.get('time_percent'))}%, material={_scalar(vs_w.get('material_percent'))}%")
+        if alt.get("waste_saved_percent") is not None:
+            segments.append(f"waste_saved={_scalar(alt['waste_saved_percent'])}%")
         diff_str = _format_profile_diff(alt.get("profile_diff") or {})
         if diff_str:
             segments.append(f"diff: {diff_str}")
         if alt.get("adhesion_risk") in ("medium", "high"):
             segments.append(f"adhesion: {alt['adhesion_risk']}")
+        if alt.get("note"):
+            segments.append(f"note: {alt['note']}")
         segments.append(f"export: slicerx export-candidate <run_dir> {alt_name}")
         lines.append("review_alternative: " + " | ".join(segments))
     artifacts = report.get("artifacts")

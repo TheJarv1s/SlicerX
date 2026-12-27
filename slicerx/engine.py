@@ -493,11 +493,19 @@ def _save_report(directory, report):
         rows.append("Constraints: " + "; ".join(active_constraints))
     ranking = report.get("orientation_ranking")
     if isinstance(ranking, dict) and isinstance(ranking.get("orientations"), list) and ranking["orientations"]:
-        ranked_summary = ", ".join(
-            f"{e['orientation']}({e['score']:.2f}, z={e['z_height_mm']:.1f}mm, ov={e['overhang_area_ratio']:.2f})"
-            for e in ranking["orientations"]
-        )
-        rows.append(f"Orientation pre-ranking ({ranking.get('elapsed_ms', 0)}ms): {ranked_summary}")
+        is_mc = bool(ranking.get("is_multicolor"))
+        if is_mc:
+            ranked_summary = ", ".join(
+                f"{e['orientation']}({e['score']:.2f}, z={e['z_height_mm']:.1f}mm, ov={e['overhang_area_ratio']:.2f}, mc={e.get('multicolor_slices', 0)})"
+                for e in ranking["orientations"]
+            )
+            rows.append(f"Orientation pre-ranking ({ranking.get('elapsed_ms', 0)}ms, multicolor=true): {ranked_summary}")
+        else:
+            ranked_summary = ", ".join(
+                f"{e['orientation']}({e['score']:.2f}, z={e['z_height_mm']:.1f}mm, ov={e['overhang_area_ratio']:.2f})"
+                for e in ranking["orientations"]
+            )
+            rows.append(f"Orientation pre-ranking ({ranking.get('elapsed_ms', 0)}ms): {ranked_summary}")
     if report.get("baseline_warnings"):
         rows.append("Baseline warnings: " + "; ".join(report["baseline_warnings"]))
     alt = report.get("review_alternative")
@@ -507,12 +515,18 @@ def _save_report(directory, report):
         vs_w = alt.get("vs_winner")
         if isinstance(vs_w, dict):
             parts.append(f"vs winner: time={vs_w.get('time_percent', '-')}% / material={vs_w.get('material_percent', '-')}%")
+        if alt.get("waste_saved_percent") is not None:
+            parts.append(f"waste_saved={alt['waste_saved_percent']}%")
+        if alt.get("group") == "ams" and alt.get("flush_grams") is not None:
+            parts.append(f"flush={alt['flush_grams']:.3f}g")
         diff = alt.get("profile_diff") or {}
         if isinstance(diff, dict) and diff:
             diff_str = ", ".join(f"{k}: {v.get('before')} -> {v.get('after')}" for k, v in diff.items())
             parts.append(f"diff: {diff_str}")
         if alt.get("adhesion_risk") in ("medium", "high"):
             parts.append(f"adhesion warning: {alt['adhesion_risk']}")
+        if alt.get("note"):
+            parts.append(f"note: {alt['note']}")
         parts.append(f"export: slicerx export-candidate {directory} {alt.get('name')}")
         rows.append(f"Review alternative: {alt.get('name')} ({alt.get('group', 'review')}) — " + "; ".join(parts))
     rows += ["",
@@ -712,7 +726,7 @@ def optimize(
     _orientation_ranking: dict | None = None,
 ):
     source,output,exe=map(lambda x:Path(x).resolve(),(source,output,exe))
-    from .tuning import adhesion_brim_variant, plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
+    from .tuning import adhesion_brim_variant, ams_variant_note, plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
     if type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("Workers must be an integer from 1 to 4")
     if type(allow_adhesion_risk) is not bool:
@@ -840,7 +854,7 @@ def optimize(
             remaining=budget-len(candidates)
             brim_slots = 1 if (brim_pair is not None and remaining >= 1) else 0
             reserve=1 if search=="full" and (remaining - brim_slots)>=4 else 0
-            planned=plan_variants(anchor.metrics,search,max(0, remaining - brim_slots),lock_z=lock_z)
+            planned=plan_variants(anchor.metrics,search,max(0, remaining - brim_slots),lock_z=lock_z,objective=norm_objective)
             stage2_tasks = []
             if brim_pair is not None and brim_slots:
                 stage2_tasks.append(brim_pair)
@@ -889,6 +903,7 @@ def optimize(
             "seconds": bm.seconds,
             "grams": bm.grams,
             "support_grams": bm.support_grams,
+            "flush_grams": bm.flush_grams,
             "waste_grams": bm.waste_grams,
             "changes": bm.changes,
             "sliced_3mf": str(Path(best_review.path)),
@@ -897,6 +912,12 @@ def optimize(
                 "material_percent": round(100 * (base.grams - bm.grams) / base.grams, 2),
             },
         }
+        if base.waste_grams > 0:
+            review_alternative["waste_saved_percent"] = round(100 * (base.waste_grams - bm.waste_grams) / base.waste_grams, 2)
+        if best_review.group == "ams":
+            note = ams_variant_note(best_review.orientation)
+            if note:
+                review_alternative["note"] = note
         if bm.first_layer is not None:
             r_blocked, r_assess = evaluate_adhesion_block(
                 best_review.orientation, bm.first_layer, base_first_layer,

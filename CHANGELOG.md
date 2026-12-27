@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0] - 2026-12-28
+
+- **Wave 1 (smart Stage 1 pre-ranker, objectives & constraints)**:
+  - Add fast deterministic single-pass 6-orientation geometric pre-ranker (`rank_orientations`) evaluating bottom contact area, overhang area ratio (> 45°), Z height, and footprint ratio across `.3mf` and binary/ASCII `.stl` inputs.
+  - Add `--objective {balanced,fast,cheap,low-waste}` (aliases `time`, `material`, `waste`) with automatic fallback to `balanced` for `low-waste` on monocolor models.
+  - Add print constraints `--lock-z`, `--no-supports`, `--max-time <sec>`, and `--max-waste <g>` with `constraint_violations` reporting and receipt conflict enforcement (`v0.2`/`v0.3` saved plans remain compatible).
+- **Wave 2 (first-layer G-code adhesion analysis)**:
+  - Add streaming first-layer G-code parser (`slicerx/adhesion.py`) supporting Bambu/Orca and Marlin/PrusaSlicer flavors (`M83`/`M82`/`G2`/`G3`) and stopping right after layer 1.
+  - Classify geometric `adhesion_risk` (`low`/`medium`/`high`), block candidates with *new* `high` risk by default unless `--allow-adhesion-risk` is passed, and automatically add a review-only `adhesion-brim` rescue candidate (`brim_type=outer_only`, `brim_width=5`) in Stage 2 when risk is `medium` or `high`.
+- **Wave 3 (color-aware AMS pre-ranker & deep AMS optimization)**:
+  - Upgrade `rank_orientations` to detect multicolor `.3mf` projects from both triangle `paint_color` attributes and `Metadata/model_settings.config` part/object `extruder` assignments, counting multicolor slices along `X`/`Y`/`Z` (`0.4 mm` bins) in the same single pass. Prioritize minimal `multicolor_slices` under `low-waste` and boost it under `balanced`, leaving monocolor scoring unchanged.
+  - Add review-required Stage 2 AMS candidates (`group: "ams"`): `ams-flush-support` (`flush_into_support=1` when `support_grams > 0.5`), `ams-flush-infill` (`flush_into_infill=1`), and `ams-flush-multiplier` (`flush_multiplier=0.8` when original `>= 0.95`), prioritizing them right after `layout-rotate` when `changes > 0` with `low-waste` or `waste_grams > 10 g`.
+  - Surface `is_multicolor`, `multicolor_slices` (`mc_slices`), `waste_saved_percent`, `flush_grams`, and AMS review notes in `report.json`, compact JSON, TOON, and `report.md`.
+
 ## [0.3.0] - 2026-12-27
 
 - **Wave 1 (geometry & grounding)**: fix grounding of rotated 3MF objects and verify in-plane Z-rotations produced by `--arrange` / `--allow-rotations` without weakening rigid-shape or mesh-signature checks.

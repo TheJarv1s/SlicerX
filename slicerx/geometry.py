@@ -206,8 +206,10 @@ COS45_EPS = math.cos(math.radians(45.0)) + 1e-6
 BOTTOM_DOT = 0.95
 BOTTOM_TOL_MM = 0.3
 _OBJ_ALIAS = {"time": "fast", "material": "cheap", "waste": "low-waste"}
+COLOR_SLICE_STEP_MM = 0.4
 _VERT_RE = re.compile(rb'x="([^"]+)"\s+y="([^"]+)"\s+z="([^"]+)"')
 _TRI_RE = re.compile(rb'v1="(\d+)"\s+v2="(\d+)"\s+v3="(\d+)"')
+_PAINT_RE = re.compile(rb'paint_color=["\']([^"\']+)["\']')
 _ASCII_VERT_RE = re.compile(
     rb"vertex\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+"
     rb"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+"
@@ -215,9 +217,53 @@ _ASCII_VERT_RE = re.compile(
 )
 
 
+def _decode_paint_color(pc: str) -> str:
+    u = pc.strip().upper()
+    if u == "4":
+        return "ext:1"
+    if u == "8":
+        return "ext:2"
+    if len(u) == 2 and u[1] == "C" and u[0] in "0123456789ABCDEF":
+        return f"ext:{int(u[0], 16) + 3}"
+    return f"pc:{pc.strip()}"
+
+
+def _parse_model_settings_extruders(z: zipfile.ZipFile) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    if "Metadata/model_settings.config" not in z.namelist():
+        return {}, {}
+    try:
+        info = z.getinfo("Metadata/model_settings.config")
+        if info.file_size > MAX_MODEL_XML:
+            return {}, {}
+        raw = z.read(info)
+        if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+            return {}, {}
+        ms = ET.fromstring(raw)
+    except (OSError, KeyError, ET.ParseError, ValueError):
+        return {}, {}
+    obj_ext: dict[str, str] = {}
+    part_ext: dict[tuple[str, str], str] = {}
+    for obj in ms.findall("object"):
+        oid = obj.get("id")
+        if not oid:
+            continue
+        oe = next((m.get("value") for m in obj.findall("metadata") if m.get("key") == "extruder" and m.get("value")), None)
+        if oe is not None:
+            obj_ext[oid] = oe
+        for part in obj.findall("part"):
+            pid = part.get("id")
+            if not pid:
+                continue
+            pe = next((m.get("value") for m in part.findall("metadata") if m.get("key") == "extruder" and m.get("value")), oe)
+            if pe is not None:
+                part_ext[(oid, pid)] = pe
+    return obj_ext, part_ext
+
+
 def _fallback_ranking(norm_objective: str, elapsed_ms: float) -> dict:
     return {
         "objective": norm_objective,
+        "is_multicolor": False,
         "total_triangles": 0,
         "sampled_triangles": 0,
         "elapsed_ms": round(elapsed_ms, 1),
@@ -230,6 +276,8 @@ def _fallback_ranking(norm_objective: str, elapsed_ms: float) -> dict:
                 "overhang_area_ratio": 0.0,
                 "z_height_mm": 0.0,
                 "footprint_ratio": 0.0,
+                "multicolor_slices": 0,
+                "multicolor_slice_ratio": 0.0,
             }
             for name in ORIENTATION_ORDER
         ],
@@ -314,7 +362,7 @@ def _accumulate_item_triangles(tri_iter, bounds, bottom, overhang):
 
 
 def _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget):
-    """Return (vertices, sampled_tris, total_tri_count) for a single 3MF object leaf."""
+    """Return (vertices, sampled_tris, sampled_paints_or_none, total_tri_count) for a 3MF leaf."""
     if kind == "et":
         obj = objs.get(oid)
         if obj is None:
@@ -332,8 +380,12 @@ def _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget):
         if not vs or nt == 0:
             raise GeometryError("Empty mesh")
         step = max(1, nt // max(1, leaf_budget))
-        tris = [(int(tr.attrib["v1"]), int(tr.attrib["v2"]), int(tr.attrib["v3"])) for tr in ts_list[::step]]
-        return vs, tris, nt
+        sampled = ts_list[::step]
+        tris = [(int(tr.attrib["v1"]), int(tr.attrib["v2"]), int(tr.attrib["v3"])) for tr in sampled]
+        paints = [tr.attrib.get("paint_color") for tr in sampled]
+        if not any(paints):
+            paints = None
+        return vs, tris, paints, nt
 
     # Large raw .model file without <components>: fast bytes.find + strided regex
     obj_match = re.search(rb'<object\b[^>]*\bid=["\']' + re.escape(oid.encode()) + rb'["\'][^>]*>', raw)
@@ -364,8 +416,12 @@ def _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget):
         if not fvs or fnt == 0:
             raise GeometryError("Empty mesh")
         fstep = max(1, fnt // max(1, leaf_budget))
-        ftris = [(int(tr.attrib["v1"]), int(tr.attrib["v2"]), int(tr.attrib["v3"])) for tr in fts_list[::fstep]]
-        return fvs, ftris, fnt
+        fsampled = fts_list[::fstep]
+        ftris = [(int(tr.attrib["v1"]), int(tr.attrib["v2"]), int(tr.attrib["v3"])) for tr in fsampled]
+        fpaints = [tr.attrib.get("paint_color") for tr in fsampled]
+        if not any(fpaints):
+            fpaints = None
+        return fvs, ftris, fpaints, fnt
 
     vs_raw = obj_slice[v_s:v_e]
     ts_raw = obj_slice[t_open_end + 1:t_e]
@@ -383,7 +439,19 @@ def _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget):
     tris = [(int(a), int(b), int(c)) for a, b, c in _TRI_RE.findall(sampled_bytes)]
     if len(tris) != len(sampled_parts):
         return _et_fallback()
-    return vs, tris, nt
+    if b"paint_color" in ts_raw:
+        paints = []
+        for p in sampled_parts:
+            if b"paint_color" in p:
+                mp = _PAINT_RE.search(p)
+                paints.append(mp.group(1).decode("ascii", "replace") if mp else None)
+            else:
+                paints.append(None)
+        if not any(paints):
+            paints = None
+    else:
+        paints = None
+    return vs, tris, paints, nt
 
 
 def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_tris: int = 40000) -> dict:
@@ -409,6 +477,9 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
     total_area = 0.0
     total_triangles = 0
     sampled_triangles = 0
+    is_multicolor = False
+    mc_slices = [0] * 6
+    mc_ratios = [0.0] * 6
 
     if ext == ".stl":
         size = source.stat().st_size
@@ -537,7 +608,10 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
                     parsed_headers[name] = ("raw", None, raw, None)
                 return parsed_headers[name]
 
-            def walk(name, oid, t, stack, leaves):
+            obj_ext, part_ext = _parse_model_settings_extruders(z)
+            color_to_id: dict[str, int] = {}
+
+            def walk(name, oid, t, stack, leaves, root_oid, base_ext):
                 nonlocal nodes
                 nodes += 1
                 if nodes > 5000 or len(stack) > 40 or (name, oid) in stack:
@@ -556,9 +630,11 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
                             )
                             if not target.startswith("3D/") or ".." in target.split("/"):
                                 raise GeometryError("Unsupported component path")
-                            walk(target, c.attrib["objectid"], _compose(_transform(c.get("transform")), t), stack + [(name, oid)], leaves)
+                            c_oid = c.attrib["objectid"]
+                            comp_ext = part_ext.get((root_oid, c_oid), base_ext)
+                            walk(target, c_oid, _compose(_transform(c.get("transform")), t), stack + [(name, oid)], leaves, root_oid, comp_ext)
                         return
-                leaves.append((name, oid, t))
+                leaves.append((name, oid, t, base_ext))
 
             _, _, _, root = get_model("3D/3dmodel.model")
             build = root.find(CORE + "build")
@@ -570,20 +646,23 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
 
             item_leaves = []
             for it in items:
+                root_oid = it.attrib["objectid"]
+                base_ext = obj_ext.get(root_oid, "1")
                 leaves = []
-                walk("3D/3dmodel.model", it.attrib["objectid"], _transform(it.get("transform")), [], leaves)
+                walk("3D/3dmodel.model", root_oid, _transform(it.get("transform")), [], leaves, root_oid, base_ext)
                 item_leaves.append(leaves)
 
             total_leaf_count = max(1, sum(len(ls) for ls in item_leaves))
             leaf_budget = max(1, max_sample_tris // total_leaf_count)
 
+            item_data = []
             for leaves in item_leaves:
                 meshes = []
                 xmin = ymin = zmin = float("inf")
                 xmax = ymax = zmax = -float("inf")
-                for name, oid, t in leaves:
+                for name, oid, t, leaf_ext in leaves:
                     kind, objs, raw, _r = get_model(name)
-                    vs, tris, nt = _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget)
+                    vs, tris, paints, nt = _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget)
                     if t != IDENTITY:
                         t00, t01, t02, t10, t11, t12, t20, t21, t22, tx, ty, tz = t
                         vs = [
@@ -601,7 +680,15 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
                         if z > zmax: zmax = z
                     total_triangles += nt
                     sampled_triangles += len(tris)
-                    meshes.append((vs, tris, nt / max(1, len(tris))))
+                    base_cid = color_to_id.setdefault(f"ext:{leaf_ext}", len(color_to_id))
+                    if paints is not None:
+                        tri_cids = [
+                            color_to_id.setdefault(_decode_paint_color(pc), len(color_to_id)) if pc else base_cid
+                            for pc in paints
+                        ]
+                    else:
+                        tri_cids = None
+                    meshes.append((vs, tris, nt / max(1, len(tris)), base_cid, tri_cids))
 
                 if not meshes or not all(math.isfinite(v) for v in (xmin, ymin, zmin, xmax, ymax, zmax)):
                     continue
@@ -612,16 +699,79 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
                     xy_areas[i] += item_xy[i]
                     if item_zh[i] > z_heights[i]:
                         z_heights[i] = item_zh[i]
+                item_data.append((meshes, (xmin, ymin, zmin, xmax, ymax, zmax)))
+
+            is_multicolor = len(color_to_id) >= 2
+            bx = by = bz = None
+            nx = ny = nz = 0
+            inv_step = 1.0 / COLOR_SLICE_STEP_MM
+            if is_multicolor and item_data:
+                nx = max(1, int(math.ceil(z_heights[3] * inv_step)))
+                ny = max(1, int(math.ceil(z_heights[1] * inv_step)))
+                nz = max(1, int(math.ceil(z_heights[0] * inv_step)))
+                bx = [0] * nx
+                by = [0] * ny
+                bz = [0] * nz
+
+            for meshes, bounds in item_data:
+                xmin, ymin, zmin = bounds[0], bounds[1], bounds[2]
 
                 def _gen():
-                    for vs, tris, scale in meshes:
-                        for i0, i1, i2 in tris:
-                            x0, y0, z0 = vs[i0]
-                            x1, y1, z1 = vs[i1]
-                            x2, y2, z2 = vs[i2]
-                            yield (x0, y0, z0, x1, y1, z1, x2, y2, z2, scale)
+                    for vs, tris, scale, base_cid, tri_cids in meshes:
+                        if is_multicolor:
+                            base_bit = 1 << base_cid
+                            for idx_t, (i0, i1, i2) in enumerate(tris):
+                                x0, y0, z0 = vs[i0]
+                                x1, y1, z1 = vs[i1]
+                                x2, y2, z2 = vs[i2]
+                                bit = (1 << tri_cids[idx_t]) if tri_cids is not None else base_bit
+                                lx = x0 if x0 < x1 else x1
+                                if x2 < lx: lx = x2
+                                hx = x0 if x0 > x1 else x1
+                                if x2 > hx: hx = x2
+                                a = int((lx - xmin) * inv_step)
+                                b = int((hx - xmin) * inv_step)
+                                if a < 0: a = 0
+                                if b >= nx: b = nx - 1
+                                for k in range(a, b + 1):
+                                    bx[k] |= bit
+                                ly = y0 if y0 < y1 else y1
+                                if y2 < ly: ly = y2
+                                hy = y0 if y0 > y1 else y1
+                                if y2 > hy: hy = y2
+                                a = int((ly - ymin) * inv_step)
+                                b = int((hy - ymin) * inv_step)
+                                if a < 0: a = 0
+                                if b >= ny: b = ny - 1
+                                for k in range(a, b + 1):
+                                    by[k] |= bit
+                                lz = z0 if z0 < z1 else z1
+                                if z2 < lz: lz = z2
+                                hz = z0 if z0 > z1 else z1
+                                if z2 > hz: hz = z2
+                                a = int((lz - zmin) * inv_step)
+                                b = int((hz - zmin) * inv_step)
+                                if a < 0: a = 0
+                                if b >= nz: b = nz - 1
+                                for k in range(a, b + 1):
+                                    bz[k] |= bit
+                                yield (x0, y0, z0, x1, y1, z1, x2, y2, z2, scale)
+                        else:
+                            for i0, i1, i2 in tris:
+                                x0, y0, z0 = vs[i0]
+                                x1, y1, z1 = vs[i1]
+                                x2, y2, z2 = vs[i2]
+                                yield (x0, y0, z0, x1, y1, z1, x2, y2, z2, scale)
 
-                total_area += _accumulate_item_triangles(_gen(), (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang)
+                total_area += _accumulate_item_triangles(_gen(), bounds, bottom, overhang)
+
+            if is_multicolor and bx is not None:
+                mc_x = sum(1 for m in bx if m & (m - 1))
+                mc_y = sum(1 for m in by if m & (m - 1))
+                mc_z = sum(1 for m in bz if m & (m - 1))
+                mc_slices = [mc_z, mc_y, mc_y, mc_x, mc_x, mc_z]
+                axis_bins = [nz, ny, ny, nx, nx, nz]
+                mc_ratios = [mc_slices[i] / max(1, axis_bins[i]) for i in range(6)]
     else:
         raise ValueError("Unsupported input extension")
 
@@ -630,12 +780,24 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
 
     max_bottom = max(bottom)
     min_z = min(z_heights) if min(z_heights) > 1e-9 else 1.0
-    if norm_obj == "low-waste":
-        w_contact, w_fp, w_ov, w_z = 0.15, 0.10, 0.25, 0.50
-    elif norm_obj == "fast":
-        w_contact, w_fp, w_ov, w_z = 0.25, 0.15, 0.35, 0.25
+    if is_multicolor:
+        min_mc = min(mc_slices)
+        max_mc = max(mc_slices)
+        if norm_obj == "low-waste":
+            w_contact, w_fp, w_ov, w_z, w_mc = 0.15, 0.05, 0.20, 0.10, 0.50
+        elif norm_obj == "fast":
+            w_contact, w_fp, w_ov, w_z, w_mc = 0.20, 0.10, 0.30, 0.20, 0.20
+        else:
+            w_contact, w_fp, w_ov, w_z, w_mc = 0.25, 0.15, 0.25, 0.10, 0.25
     else:
-        w_contact, w_fp, w_ov, w_z = 0.30, 0.20, 0.35, 0.15
+        min_mc = max_mc = 0
+        w_mc = 0.0
+        if norm_obj == "low-waste":
+            w_contact, w_fp, w_ov, w_z = 0.15, 0.10, 0.25, 0.50
+        elif norm_obj == "fast":
+            w_contact, w_fp, w_ov, w_z = 0.25, 0.15, 0.35, 0.25
+        else:
+            w_contact, w_fp, w_ov, w_z = 0.30, 0.20, 0.35, 0.15
 
     entries = []
     for i, name in enumerate(ORIENTATION_ORDER):
@@ -649,6 +811,9 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
             + w_ov * (1.0 - min(1.0, ov_ratio * 2.0))
             + w_z * z_eff
         )
+        if is_multicolor:
+            mc_eff = 1.0 if max_mc == 0 else (min_mc + 1.0) / (mc_slices[i] + 1.0)
+            score += w_mc * mc_eff
         entries.append({
             "orientation": name,
             "score": round(score, 4),
@@ -656,6 +821,8 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
             "overhang_area_ratio": round(ov_ratio, 4),
             "z_height_mm": round(z_heights[i], 2),
             "footprint_ratio": round(fp_ratio, 4),
+            "multicolor_slices": mc_slices[i],
+            "multicolor_slice_ratio": round(mc_ratios[i], 4),
         })
 
     order_idx = {n: i for i, n in enumerate(ORIENTATION_ORDER)}
@@ -663,6 +830,7 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
     recommended_order = ["original", *(e["orientation"] for e in entries if e["orientation"] != "original")]
     return {
         "objective": norm_obj,
+        "is_multicolor": is_multicolor,
         "total_triangles": total_triangles,
         "sampled_triangles": sampled_triangles,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),

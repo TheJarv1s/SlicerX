@@ -3,7 +3,7 @@
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Version](https://img.shields.io/badge/Version-0.3.0-2e6e52)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.4.0-2e6e52)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/License-MIT-298C79)](LICENSE)
 
 **English** · [Русский](README.ru.md)
@@ -79,12 +79,14 @@ Output: `report.json`, `report.md`, per-orientation archives/logs, and `best.3mf
 
 ## AXI CLI
 
-SlicerX 0.3.0 ships an agent-ergonomic CLI built for shell automation (prepared for the `axi.md` community catalog; not officially certified). See [docs/axi-cli.md](docs/axi-cli.md) for exit codes, HTTP status mappings, safety guarantees, and a PowerShell workflow.
+SlicerX 0.4.0 ships an agent-ergonomic CLI built for shell automation (prepared for the `axi.md` community catalog; not officially certified). See [docs/axi-cli.md](docs/axi-cli.md) for exit codes, HTTP status mappings, safety guarantees, and a PowerShell workflow.
 
 - Discovery: `slicerx` / `slicerx home`, `slicerx --version`, `slicerx doctor`, `slicerx operations [--query <term>]`, `slicerx schema <operation>`.
+- Smart Stage 1 & constraints: single-pass 6-orientation geometric pre-ranker (`is_multicolor` + `multicolor_slices` along X/Y/Z for painted and multi-part AMS `.3mf` projects), `--objective {balanced,fast,cheap,low-waste}`, `--lock-z`, `--no-supports`, `--max-time <sec>`, `--max-waste <g>`.
+- First-layer adhesion gating: streaming layer-1 G-code parser classifies `adhesion_risk` (`low`/`medium`/`high`), blocks *new* `high` risk unless `--allow-adhesion-risk` is set, and auto-adds review-only `adhesion-brim` rescue candidate when risk is `medium` or `high`.
 - Two-phase execution & receipts: `slicerx plan ... --save-plan plan.json`, then `slicerx execute --plan plan.json --out <new-dir> --confirm --request-id <id>` (atomic `at-most-once` receipts, `--workers 1..4` parallel slicing, `--warning-policy {no-new,strict,allow}`).
 - Inspection, export & queue: `slicerx inspect <file>`, `slicerx verify <target> [--source <input>]`, `slicerx diff <baseline> <candidate>`, `slicerx export-candidate <run_dir> <candidate> [--out <path.3mf>]`, `slicerx jobs list|status|receipt`.
-- Review alternatives: when `--allow-tradeoffs` is off and a valid `review: yes` candidate strictly beats the current winner (or baseline), `report.json`, compact JSON, TOON, `report.md`, MCP `slicerx_status`, and REST `GET /jobs/{id}` highlight `review_alternative` with savings and `profile_diff` so you can export it for GUI inspection with `slicerx export-candidate` without re-slicing.
+- Review alternatives & AMS optimization: Stage 2 generates review-required AMS waste candidates (`ams-flush-support`, `ams-flush-infill`, `ams-flush-multiplier`) prioritized on multicolor `low-waste` runs (or `waste_grams > 10 g`). When `--allow-tradeoffs` is off and a valid `review: yes` candidate strictly beats the current winner (or baseline), `report.json`, compact JSON, TOON, `report.md`, MCP `slicerx_status`, and REST `GET /jobs/{id}` highlight `review_alternative` with savings, `waste_saved_percent`, `profile_diff`, and notes so you can export it with `slicerx export-candidate` without re-slicing.
 - Output flags: default compact **TOON**, `--format json` for raw JSON, `--full` for complete profiles/hashes/reports.
 
 ```powershell
@@ -152,4 +154,4 @@ uv run python -m unittest discover -s tests -v
 
 ## Verification & license
 
-104 offline tests cover selection, archive and geometry validation, rotated 3MF grounding and in-plane Z-rotation checks, warning policies (`no-new`, `strict`, `allow`), `review_alternative` highlighting, `export-candidate`, round-trip compatibility, tuning policy, TOON/JSON formatters, AXI CLI exit codes, atomic request receipts, workspace boundaries, MCP tools, and loopback REST endpoints. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).
+131 offline tests cover selection, archive and geometry validation, color-aware 6-orientation pre-ranking, constraints (`--lock-z`, `--no-supports`, `--max-time`, `--max-waste`), first-layer G-code adhesion analysis and auto `adhesion-brim`, AMS Stage 2 optimization (`ams-flush-support`, `ams-flush-infill`, `ams-flush-multiplier`), rotated 3MF grounding and in-plane Z-rotation checks, warning policies (`no-new`, `strict`, `allow`), `review_alternative` highlighting, `export-candidate`, round-trip compatibility, tuning policy, TOON/JSON formatters, AXI CLI exit codes, atomic request receipts, workspace boundaries, MCP tools, and loopback REST endpoints. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).
