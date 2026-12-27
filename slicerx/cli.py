@@ -1,34 +1,491 @@
 """Command line entrypoint for SlicerX."""
+from __future__ import annotations
+
 import argparse
+import hashlib
 import json
+import os
 import sys
 from pathlib import Path
-from .engine import ORIENTATIONS, OBJECTIVES, SliceError, optimize, read_metrics
-from dataclasses import asdict
+
+from . import __version__
+from .contracts import get_operation_schema, search_operations, validate_request_id
+from .doctor import locate_engine, run_doctor
+from .engine import (
+    OBJECTIVES,
+    ORIENTATIONS,
+    SliceError,
+    build_plan,
+    diff_slices,
+    inspect_source,
+    optimize,
+    verify_target,
+)
+from .formatters import compact_report, render_output
+from .jobs import Jobs
+from .receipts import OutcomeUnknownError, ReceiptConflictError, ReceiptStore
 from .tuning import SEARCH_MODES
-from .doctor import locate_engine
+
+__all__ = ["locate_engine", "main"]
+
+
+def _add_plan_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--objective", choices=sorted(OBJECTIVES), default="balanced")
+    parser.add_argument("--orientations", nargs="+", choices=list(ORIENTATIONS), default=list(ORIENTATIONS))
+    parser.add_argument("--machine", type=Path)
+    parser.add_argument("--process", type=Path)
+    parser.add_argument("--filament", type=Path)
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument(
+        "--allow-warnings",
+        action="store_true",
+        help="Allow ranking warned slices for analysis; does not certify printability",
+    )
+    parser.add_argument(
+        "--search",
+        choices=sorted(SEARCH_MODES),
+        default="orientation",
+        help="Expand search to layout, supports, settings or full",
+    )
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=18,
+        help="Maximum actual slicing candidates, including original (1..32)",
+    )
+    parser.add_argument(
+        "--allow-tradeoffs",
+        action="store_true",
+        help="Rank support, infill, layer and sequential changes for review; does not certify quality",
+    )
+
+
+def _validate_workers(workers: int) -> int:
+    if type(workers) is not int or not 1 <= workers <= 4:
+        raise ValueError("Workers must be an integer from 1 to 4")
+    return workers
+
+
+def _receipt_store(out_dir: Path) -> ReceiptStore:
+    ws = os.getenv("SLICERX_WORKSPACE")
+    if ws:
+        ws_path = Path(ws)
+        if ws_path.is_dir():
+            return ReceiptStore(ws_path.resolve() / ".slicerx-jobs" / ".slicerx-receipts")
+    return ReceiptStore(out_dir.resolve().parent / ".slicerx-receipts")
+
+
+def _print(data: dict, args: argparse.Namespace) -> None:
+    print(render_output(data, fmt=args.format, full=args.full))
+
+
+def _home_payload() -> dict:
+    ops = [
+        {"name": op["name"], "mutates_files": op["mutates_files"], "summary": op["summary"]}
+        for op in search_operations(None)
+    ]
+    return {
+        "tool": "slicerx",
+        "version": __version__,
+        "description": "Offline 3D-print optimization via real OrcaSlicer slicing.",
+        "operations": ops,
+        "next": "slicerx doctor",
+    }
+
+
+def _run_with_receipt(
+    *,
+    request_id: str,
+    plan: dict,
+    out_dir: Path,
+    workers: int,
+    machine,
+    process,
+    filament,
+    args: argparse.Namespace,
+    expected_plan: tuple[str, str] | None = None,
+) -> int:
+    validate_request_id(request_id)
+    _validate_workers(workers)
+    resolved_out = out_dir.resolve()
+    store = _receipt_store(resolved_out)
+    params_key = hashlib.sha256(f"{plan['params_sha256']}:{workers}".encode()).hexdigest()
+    saved, replayed = store.begin(request_id, plan["input_sha256"], params_key, resolved_out)
+    if replayed:
+        status = saved.get("status")
+        summary = saved.get("result_summary")
+        if status == "failed":
+            err = (
+                saved.get("error")
+                or (summary.get("error") if isinstance(summary, dict) else None)
+                or "Previous execution failed"
+            )
+            payload = {
+                **(summary if isinstance(summary, dict) else {}),
+                "status": "failed",
+                "error": err,
+                "request_id": request_id,
+                "output_dir": saved.get("output_dir"),
+                "replayed": True,
+            }
+            _print(payload, args)
+            return 2
+        if status in ("complete", "no_winner"):
+            payload = None
+            if args.full and saved.get("output_dir"):
+                report_path = Path(saved["output_dir"]) / "report.json"
+                if report_path.is_file():
+                    payload = json.loads(report_path.read_text(encoding="utf-8"))
+            if payload is None:
+                payload = (
+                    dict(summary)
+                    if isinstance(summary, dict)
+                    else {"status": status, "output_dir": saved.get("output_dir")}
+                )
+            payload["request_id"] = request_id
+            payload["replayed"] = True
+            _print(payload, args)
+            return 0 if status == "complete" else 3
+        raise OutcomeUnknownError("Request outcome unknown")
+
+    try:
+        exe = locate_engine(args.orca)
+        report = optimize(
+            plan["input"],
+            resolved_out,
+            exe,
+            orientations=plan["stage1_orientations"],
+            objective=plan["objective"],
+            machine=machine,
+            process=process,
+            filament=filament,
+            timeout=plan["timeout"],
+            allow_warnings=plan["allow_warnings"],
+            search=plan["search"],
+            budget=plan["budget"],
+            allow_tradeoffs=plan["allow_tradeoffs"],
+            workers=workers,
+            _expected_plan=expected_plan,
+        )
+        status = "complete" if report.get("winner") else "no_winner"
+        store.finish(request_id, status, result_summary=compact_report(report), error=None)
+        _print(report, args)
+        return 0 if status == "complete" else 3
+    except Exception as exc:
+        store.finish(request_id, "failed", result_summary=None, error=str(exc) or type(exc).__name__)
+        raise
+    except BaseException as exc:
+        store.finish(request_id, "failed", result_summary=None, error=str(exc) or type(exc).__name__)
+        raise
+
+
+def _load_plan(plan_file: Path) -> tuple[dict, dict]:
+    raw = json.loads(plan_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Plan file must contain a JSON object")
+    required = (
+        "input",
+        "input_sha256",
+        "params_sha256",
+        "stage1_orientations",
+        "objective",
+        "search",
+        "budget",
+        "timeout",
+        "allow_warnings",
+        "allow_tradeoffs",
+    )
+    missing = [key for key in required if key not in raw]
+    if missing:
+        raise ValueError(f"Plan file missing required fields: {', '.join(missing)}")
+    profiles = raw.get("profiles") or {}
+    if not isinstance(profiles, dict):
+        raise ValueError("Plan profiles must be a JSON object")
+    return raw, profiles
+
+
+def _handle_jobs(args: argparse.Namespace) -> int:
+    workspace = Path(args.workspace or os.getenv("SLICERX_WORKSPACE") or ".").resolve()
+    if args.jobs_action == "list":
+        if not (workspace / ".slicerx-jobs").is_dir():
+            _print({"jobs": [], "next": "slicerx plan <input>"}, args)
+            return 0
+        with Jobs(workspace, Path("orca-slicer")) as jobs:
+            _print({"jobs": jobs.list_jobs()}, args)
+        return 0
+    if args.jobs_action == "status":
+        with Jobs(workspace, Path("orca-slicer")) as jobs:
+            _print(jobs.status(args.job_id), args)
+        return 0
+    if args.jobs_action == "receipt":
+        validate_request_id(args.request_id)
+        candidates = [
+            workspace / ".slicerx-jobs" / ".slicerx-receipts",
+            workspace / ".slicerx-receipts",
+        ]
+        for directory in candidates:
+            if not directory.is_dir():
+                continue
+            store = ReceiptStore(directory)
+            path = store._path(args.request_id)
+            if path.is_file():
+                _print(store._read(path), args)
+                return 0
+        raise ValueError(f"Receipt not found: {args.request_id}")
+    raise ValueError(f"Unknown jobs action: {args.jobs_action}")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    globals_parent = argparse.ArgumentParser(add_help=False)
+    globals_parent.add_argument(
+        "--format",
+        choices=("toon", "json"),
+        default=argparse.SUPPRESS,
+        help="Output format (default: toon)",
+    )
+    globals_parent.add_argument(
+        "--full",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Include full report or metrics payload",
+    )
+    globals_parent.add_argument(
+        "--orca",
+        default=argparse.SUPPRESS,
+        help="Explicit path to orca-slicer executable",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="slicerx",
+        description="Optimize 3D-print candidates by actual offline OrcaSlicer slicing.",
+    )
+    parser.add_argument("--version", action="store_true", help="Print SlicerX version and exit")
+    parser.add_argument("--format", choices=("toon", "json"), default="toon", help="Output format (default: toon)")
+    parser.add_argument("--full", action="store_true", help="Include full report or metrics payload")
+    parser.add_argument("--orca", help="Explicit path to orca-slicer executable")
+
+    sub = parser.add_subparsers(dest="action")
+
+    sub.add_parser("home", parents=[globals_parent], help="Show compact AXI home card")
+
+    doc = sub.add_parser("doctor", parents=[globals_parent], help="Check Python, workspace and OrcaSlicer capabilities")
+    doc.add_argument("--workspace", type=Path, help="Optional workspace directory to check")
+
+    ops = sub.add_parser("operations", parents=[globals_parent], help="List discoverable operations")
+    ops.add_argument("--query", help="Filter operations by keyword")
+
+    sch = sub.add_parser("schema", parents=[globals_parent], help="Show input/output schema for an operation")
+    sch.add_argument("operation", help="Operation name")
+
+    ins = sub.add_parser("inspect", parents=[globals_parent], help="Inspect a model, project or sliced plate")
+    ins.add_argument("file", type=Path)
+
+    pln = sub.add_parser("plan", parents=[globals_parent], help="Validate inputs and plan candidate slices")
+    _add_plan_args(pln)
+    pln.add_argument("--save-plan", type=Path, help="Save the generated plan JSON to a file")
+
+    opt = sub.add_parser("optimize", parents=[globals_parent], help="Slice candidates and select a winner")
+    _add_plan_args(opt)
+    opt.add_argument("--out", type=Path)
+    opt.add_argument("--dry-run", action="store_true", help="Validate and print plan without slicing")
+    opt.add_argument("--workers", type=int, default=1, help="Parallel slicing workers (1..4)")
+    opt.add_argument("--request-id", help="Idempotent request ID for receipt tracking")
+    opt.add_argument("--confirm", action="store_true", help="Confirm execution of mutating optimization")
+
+    exe = sub.add_parser("execute", parents=[globals_parent], help="Execute a saved plan with receipt tracking")
+    exe.add_argument("--plan", type=Path, required=True, help="Path to plan JSON created by `slicerx plan --save-plan`")
+    exe.add_argument("--out", type=Path, required=True, help="Output directory for run artifacts")
+    exe.add_argument("--confirm", action="store_true", help="Confirm execution")
+    exe.add_argument("--request-id", help="Idempotent request ID (required)")
+    exe.add_argument("--workers", type=int, default=1, help="Parallel slicing workers (1..4)")
+
+    ver = sub.add_parser("verify", parents=[globals_parent], help="Verify a run directory or 3MF project")
+    ver.add_argument("target", type=Path)
+    ver.add_argument("--source", type=Path)
+
+    dif = sub.add_parser("diff", parents=[globals_parent], help="Compare two sliced plates")
+    dif.add_argument("baseline", type=Path)
+    dif.add_argument("candidate", type=Path)
+
+    jobs_p = sub.add_parser("jobs", parents=[globals_parent], help="Inspect local job queue and receipts")
+    jobs_sub = jobs_p.add_subparsers(dest="jobs_action", required=True)
+    j_list = jobs_sub.add_parser("list", parents=[globals_parent], help="List local jobs")
+    j_list.add_argument("--workspace", type=Path)
+    j_status = jobs_sub.add_parser("status", parents=[globals_parent], help="Show job status")
+    j_status.add_argument("job_id")
+    j_status.add_argument("--workspace", type=Path)
+    j_rcpt = jobs_sub.add_parser("receipt", parents=[globals_parent], help="Show request receipt")
+    j_rcpt.add_argument("request_id")
+    j_rcpt.add_argument("--workspace", type=Path)
+
+    return parser
+
+
+def _detect_format(argv) -> str:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    for i, token in enumerate(tokens):
+        if token == "--format" and i + 1 < len(tokens) and tokens[i + 1] in ("toon", "json"):
+            return tokens[i + 1]
+        if token.startswith("--format="):
+            value = token.split("=", 1)[1]
+            if value in ("toon", "json"):
+                return value
+    return "toon"
+
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(prog="slicerx",description="Optimize 3D-print candidates by actual offline OrcaSlicer slicing.")
-    sub=parser.add_subparsers(dest="action",required=True)
-    opt=sub.add_parser("optimize")
-    opt.add_argument("input",type=Path); opt.add_argument("--out",type=Path,required=True)
-    opt.add_argument("--orca");opt.add_argument("--objective",choices=sorted(OBJECTIVES),default="balanced")
-    opt.add_argument("--orientations",nargs="+",choices=list(ORIENTATIONS),default=list(ORIENTATIONS))
-    opt.add_argument("--machine",type=Path);opt.add_argument("--process",type=Path);opt.add_argument("--filament",type=Path)
-    opt.add_argument("--timeout",type=int,default=180);opt.add_argument("--allow-warnings",action="store_true",help="Allow ranking warned slices for analysis; does not certify printability")
-    opt.add_argument("--search",choices=sorted(SEARCH_MODES),default="orientation",help="Expand search to layout, supports, settings or full")
-    opt.add_argument("--budget",type=int,default=18,help="Maximum actual slicing candidates, including original (1..32)")
-    opt.add_argument("--allow-tradeoffs",action="store_true",help="Rank support, infill, layer and sequential changes for review; does not certify quality")
-    ins=sub.add_parser("inspect");ins.add_argument("file",type=Path)
-    args=parser.parse_args(argv)
+    parser = _build_parser()
+    fmt = _detect_format(argv)
+    args = parser.parse_args(argv)
+    fmt = args.format
     try:
-        if args.action=="inspect":
-            print(json.dumps(asdict(read_metrics(args.file)),indent=2,ensure_ascii=False));return 0
-        report=optimize(args.input,args.out,locate_engine(args.orca),args.orientations,args.objective,
-                        args.machine,args.process,args.filament,args.timeout,args.allow_warnings,search=args.search,budget=args.budget,allow_tradeoffs=args.allow_tradeoffs)
-        print(json.dumps(report,indent=2,ensure_ascii=False));return 0 if report["winner"] else 3
-    except (ValueError,OSError,SliceError) as e:
-        print(f"SlicerX: {e}",file=sys.stderr);return 2
+        if args.version:
+            print(f"slicerx {__version__}")
+            return 0
+        if args.action in (None, "home"):
+            _print(_home_payload(), args)
+            return 0
+        if args.action == "doctor":
+            result = run_doctor(args.orca, args.workspace)
+            _print(result, args)
+            return 0 if result["ok"] else 2
+        if args.action == "operations":
+            _print({"operations": search_operations(args.query)}, args)
+            return 0
+        if args.action == "schema":
+            _print(get_operation_schema(args.operation), args)
+            return 0
+        if args.action == "inspect":
+            _print(inspect_source(args.file), args)
+            return 0
+        if args.action == "plan":
+            plan = build_plan(
+                args.input,
+                orientations=args.orientations,
+                objective=args.objective,
+                machine=args.machine,
+                process=args.process,
+                filament=args.filament,
+                timeout=args.timeout,
+                allow_warnings=args.allow_warnings,
+                search=args.search,
+                budget=args.budget,
+                allow_tradeoffs=args.allow_tradeoffs,
+            )
+            if args.save_plan:
+                saved_plan = {
+                    **plan,
+                    "profiles": {
+                        "machine": str(args.machine.resolve()) if args.machine else None,
+                        "process": str(args.process.resolve()) if args.process else None,
+                        "filament": str(args.filament.resolve()) if args.filament else None,
+                    },
+                }
+                args.save_plan.parent.mkdir(parents=True, exist_ok=True)
+                args.save_plan.write_text(json.dumps(saved_plan, indent=2, ensure_ascii=False), encoding="utf-8")
+                plan = {**plan, "plan_file": str(args.save_plan)}
+            _print(plan, args)
+            return 0
+        if args.action == "optimize":
+            if args.dry_run:
+                plan = build_plan(
+                    args.input,
+                    orientations=args.orientations,
+                    objective=args.objective,
+                    machine=args.machine,
+                    process=args.process,
+                    filament=args.filament,
+                    timeout=args.timeout,
+                    allow_warnings=args.allow_warnings,
+                    search=args.search,
+                    budget=args.budget,
+                    allow_tradeoffs=args.allow_tradeoffs,
+                )
+                _print(plan, args)
+                return 0
+            if args.out is None:
+                raise ValueError("--out is required unless --dry-run is set")
+            _validate_workers(args.workers)
+            if args.request_id is not None:
+                plan = build_plan(
+                    args.input,
+                    orientations=args.orientations,
+                    objective=args.objective,
+                    machine=args.machine,
+                    process=args.process,
+                    filament=args.filament,
+                    timeout=args.timeout,
+                    allow_warnings=args.allow_warnings,
+                    search=args.search,
+                    budget=args.budget,
+                    allow_tradeoffs=args.allow_tradeoffs,
+                )
+                return _run_with_receipt(
+                    request_id=args.request_id,
+                    plan=plan,
+                    out_dir=args.out,
+                    workers=args.workers,
+                    machine=args.machine,
+                    process=args.process,
+                    filament=args.filament,
+                    args=args,
+                    expected_plan=(plan["input_sha256"], plan["params_sha256"]),
+                )
+            report = optimize(
+                args.input,
+                args.out,
+                locate_engine(args.orca),
+                args.orientations,
+                args.objective,
+                args.machine,
+                args.process,
+                args.filament,
+                args.timeout,
+                args.allow_warnings,
+                search=args.search,
+                budget=args.budget,
+                allow_tradeoffs=args.allow_tradeoffs,
+                workers=args.workers,
+            )
+            _print(report, args)
+            return 0 if report["winner"] else 3
+        if args.action == "execute":
+            if not args.confirm:
+                raise ValueError("--confirm is required for execute")
+            if not args.request_id:
+                raise ValueError("--request-id is required for execute")
+            validate_request_id(args.request_id)
+            _validate_workers(args.workers)
+            plan, profiles = _load_plan(args.plan)
+            return _run_with_receipt(
+                request_id=args.request_id,
+                plan=plan,
+                out_dir=args.out,
+                workers=args.workers,
+                machine=profiles.get("machine"),
+                process=profiles.get("process"),
+                filament=profiles.get("filament"),
+                args=args,
+                expected_plan=(plan["input_sha256"], plan["params_sha256"]),
+            )
+        if args.action == "verify":
+            result = verify_target(args.target, args.source)
+            _print(result, args)
+            return 0 if result["ok"] else 2
+        if args.action == "diff":
+            _print(diff_slices(args.baseline, args.candidate), args)
+            return 0
+        if args.action == "jobs":
+            return _handle_jobs(args)
+        raise ValueError(f"Unknown command: {args.action}")
+    except OutcomeUnknownError as exc:
+        print(render_output({"status": "outcome-unknown", "error": str(exc)}, fmt=fmt))
+        return 4
+    except (ReceiptConflictError, ValueError, OSError, SliceError, json.JSONDecodeError) as exc:
+        print(render_output({"status": "error", "error": str(exc)}, fmt=fmt))
+        return 2
 
-if __name__=="__main__": raise SystemExit(main())
+
+if __name__ == "__main__":
+    raise SystemExit(main())

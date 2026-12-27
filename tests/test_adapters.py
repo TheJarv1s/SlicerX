@@ -1,0 +1,200 @@
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from slicerx.jobs import Jobs
+from slicerx.mcp_server import build_server
+from slicerx.receipts import ReceiptConflictError
+from slicerx.rest import make_server
+
+
+def _full_report():
+    return {
+        "schema": 3,
+        "baseline_profile": {f"k{i}": i for i in range(45)},
+        "unverified": ["surface_finish"],
+        "winner": "original",
+        "pareto": ["original"],
+        "best_3mf": "best.3mf",
+        "best_project_3mf": "best-project.3mf",
+        "candidates": [
+            {
+                "orientation": "original",
+                "group": "orientation",
+                "metrics": {
+                    "seconds": 100.0,
+                    "grams": 12.0,
+                    "model_grams": 10.0,
+                    "support_grams": 1.0,
+                    "tower_grams": 0.5,
+                    "flush_grams": 0.5,
+                    "changes": 1,
+                    "warnings": [],
+                    "profile": {f"k{i}": i for i in range(45)},
+                    "geometry": {"objects": [{"triangles": 100}], "mesh_signatures": ["x" * 64]},
+                },
+                "profile_diff": {},
+                "review_required": False,
+                "error": None,
+            }
+        ],
+    }
+
+
+def _full_metrics():
+    return _full_report()["candidates"][0]["metrics"]
+
+
+class AdaptersTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.stl = self.root / "part.stl"
+        self.stl.write_bytes(bytes(84))
+        self.model = self.root / "part.3mf"
+        self.model.write_bytes(b"fixture")
+        for key in ("machine", "process", "filament"):
+            (self.root / f"{key}.json").write_text("{}", encoding="utf-8")
+        self.token = "a" * 32
+
+    def _http(self, port, method, path, body=None, headers=None):
+        hdrs = {"Authorization": f"Bearer {self.token}"}
+        if headers:
+            hdrs.update(headers)
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method=method)
+        try:
+            with urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_rest_endpoints_and_idempotency(self):
+        def fake_opt(source, output, exe, **kwargs):
+            output.mkdir()
+            return _full_report()
+
+        with patch("slicerx.jobs.optimize", side_effect=fake_opt):
+            with Jobs(self.root, self.root / "orca.exe") as jobs:
+                server = make_server(jobs, self.token, port=0)
+                port = server.server_address[1]
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    # Unauthorized
+                    status, _ = self._http(port, "GET", "/health", headers={"Authorization": "Bearer wrong"})
+                    self.assertEqual(status, 401)
+                    # Origin rejected
+                    status, _ = self._http(port, "GET", "/health", headers={"Origin": "https://evil.example"})
+                    self.assertEqual(status, 403)
+                    # Doctor
+                    status, doc = self._http(port, "GET", "/doctor")
+                    self.assertEqual(status, 200)
+                    self.assertIn("ok", doc)
+                    # Plan
+                    status, plan = self._http(port, "POST", "/plan", {
+                        "input": "part.stl",
+                        "machine": "machine.json",
+                        "process": "process.json",
+                        "filament": "filament.json",
+                        "orientations": ["original"],
+                    })
+                    self.assertEqual(status, 200)
+                    self.assertEqual(plan["stage1_orientations"], ["original"])
+                    # Submit with Idempotency-Key header
+                    submit_body = {
+                        "input": "part.stl",
+                        "machine": "machine.json",
+                        "process": "process.json",
+                        "filament": "filament.json",
+                        "orientations": ["original"],
+                    }
+                    status, queued = self._http(port, "POST", "/jobs", submit_body, headers={"Idempotency-Key": "idem.1"})
+                    self.assertEqual(status, 202)
+                    job_id = queued["job_id"]
+                    jobs.wait(job_id, 5)
+                    # Conflicting Idempotency-Key vs body request_id
+                    status, _ = self._http(port, "POST", "/jobs", {**submit_body, "request_id": "other.1"}, headers={"Idempotency-Key": "idem.1"})
+                    self.assertEqual(status, 400)
+                    # Compact vs full GET /jobs/{id}
+                    status, comp = self._http(port, "GET", f"/jobs/{job_id}")
+                    self.assertEqual(status, 200)
+                    self.assertNotIn("baseline_profile", comp["report"])
+                    status, full = self._http(port, "GET", f"/jobs/{job_id}?full=1")
+                    self.assertEqual(status, 200)
+                    self.assertIn("baseline_profile", full["report"])
+                    # GET /jobs list
+                    status, listing = self._http(port, "GET", "/jobs")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(len(listing["jobs"]), 1)
+                    # POST /inspect compact vs full
+                    with patch.object(jobs, "inspect", return_value=_full_metrics()):
+                        status, insp_c = self._http(port, "POST", "/inspect", {"path": "part.3mf"})
+                        self.assertEqual(status, 200)
+                        self.assertNotIn("profile", insp_c)
+                        status, insp_f = self._http(port, "POST", "/inspect?full=1", {"path": "part.3mf"})
+                        self.assertEqual(status, 200)
+                        self.assertIn("profile", insp_f)
+                    # POST /verify & POST /diff
+                    with patch.object(jobs, "verify", return_value={"ok": True, "checks": []}):
+                        status, ver = self._http(port, "POST", "/verify", {"target": "part.3mf"})
+                        self.assertEqual(status, 200)
+                        self.assertTrue(ver["ok"])
+                    with patch.object(jobs, "diff", return_value={"deltas": {"seconds": 0}}):
+                        status, dif = self._http(port, "POST", "/diff", {"baseline": "part.3mf", "candidate": "part.3mf"})
+                        self.assertEqual(status, 200)
+                        self.assertEqual(dif["deltas"]["seconds"], 0)
+                    # ReceiptConflictError -> 409
+                    with patch.object(jobs, "submit", side_effect=ReceiptConflictError("already used")):
+                        status, err = self._http(port, "POST", "/jobs", submit_body, headers={"Idempotency-Key": "idem.1"})
+                        self.assertEqual(status, 409)
+                        self.assertIn("already used", err["error"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+    def test_mcp_tools_registered_and_compact(self):
+        with Jobs(self.root, self.root / "orca.exe") as jobs:
+            server = build_server(jobs)
+            tools = {t.name: t.fn for t in server._tool_manager.list_tools()}
+            self.assertEqual(
+                set(tools),
+                {
+                    "slicerx_submit",
+                    "slicerx_status",
+                    "slicerx_inspect",
+                    "slicerx_doctor",
+                    "slicerx_plan",
+                    "slicerx_verify",
+                    "slicerx_diff",
+                },
+            )
+            with patch.object(jobs, "inspect", return_value=_full_metrics()):
+                self.assertNotIn("profile", tools["slicerx_inspect"]("part.3mf"))
+                self.assertIn("profile", tools["slicerx_inspect"]("part.3mf", full=True))
+            with patch.object(jobs, "status", return_value={"job_id": "a" * 32, "status": "complete", "report": _full_report()}):
+                self.assertNotIn("baseline_profile", tools["slicerx_status"]("a" * 32)["report"])
+                self.assertIn("baseline_profile", tools["slicerx_status"]("a" * 32, full=True)["report"])
+            self.assertIn("ok", tools["slicerx_doctor"]())
+            plan = tools["slicerx_plan"](
+                "part.stl",
+                orientations=["original"],
+                machine="machine.json",
+                process="process.json",
+                filament="filament.json",
+            )
+            self.assertEqual(plan["stage1_orientations"], ["original"])
+            with patch.object(jobs, "verify", return_value={"ok": True}):
+                self.assertTrue(tools["slicerx_verify"]("part.3mf")["ok"])
+            with patch.object(jobs, "diff", return_value={"deltas": {}}):
+                self.assertEqual(tools["slicerx_diff"]("part.3mf", "part.3mf"), {"deltas": {}})

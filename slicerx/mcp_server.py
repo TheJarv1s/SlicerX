@@ -1,25 +1,111 @@
 """MCP stdio server. All filesystem access limited to SLICERX_WORKSPACE."""
 from mcp.server.fastmcp import FastMCP
+
+from .formatters import compact_job, compact_metrics
 from .jobs import from_environment
+
+
+def build_server(jobs) -> FastMCP:
+    """Create a FastMCP server bound to an existing Jobs instance."""
+    server = FastMCP("SlicerX")
+
+    @server.tool()
+    def slicerx_submit(
+        input: str,
+        orientations: list[str] | None = None,
+        objective: str = "balanced",
+        machine: str | None = None,
+        process: str | None = None,
+        filament: str | None = None,
+        timeout: int = 180,
+        allow_warnings: bool = False,
+        search: str = "orientation",
+        budget: int = 18,
+        allow_tradeoffs: bool = False,
+        request_id: str | None = None,
+        workers: int = 1,
+    ) -> dict:
+        """Start offline slicing and orientation comparison. Paths are workspace-relative. Never sends a print job."""
+        result = jobs.submit(
+            input,
+            orientations,
+            objective,
+            machine,
+            process,
+            filament,
+            timeout,
+            allow_warnings,
+            search,
+            budget,
+            allow_tradeoffs,
+            request_id=request_id,
+            workers=workers,
+        )
+        return compact_job(result) if isinstance(result.get("report"), dict) else result
+
+    @server.tool()
+    def slicerx_status(job_id: str, full: bool = False) -> dict:
+        """Get queued/running/completed job and report. Poll until terminal."""
+        result = jobs.status(job_id)
+        return result if full else compact_job(result)
+
+    @server.tool()
+    def slicerx_inspect(path: str, full: bool = False) -> dict:
+        """Read and validate a sliced 3MF file inside the workspace."""
+        result = jobs.inspect(path)
+        return result if full else compact_metrics(result)
+
+    @server.tool()
+    def slicerx_doctor() -> dict:
+        """Check Python, workspace writability and OrcaSlicer capabilities."""
+        return jobs.doctor()
+
+    @server.tool()
+    def slicerx_plan(
+        input: str,
+        orientations: list[str] | None = None,
+        objective: str = "balanced",
+        machine: str | None = None,
+        process: str | None = None,
+        filament: str | None = None,
+        timeout: int = 180,
+        allow_warnings: bool = False,
+        search: str = "orientation",
+        budget: int = 18,
+        allow_tradeoffs: bool = False,
+    ) -> dict:
+        """Validate workspace inputs and plan candidate slices without executing OrcaSlicer."""
+        return jobs.plan(
+            input,
+            orientations=orientations,
+            objective=objective,
+            machine=machine,
+            process=process,
+            filament=filament,
+            timeout=timeout,
+            allow_warnings=allow_warnings,
+            search=search,
+            budget=budget,
+            allow_tradeoffs=allow_tradeoffs,
+        )
+
+    @server.tool()
+    def slicerx_verify(target: str, source: str | None = None) -> dict:
+        """Verify a workspace job directory or 3MF project artifact."""
+        return jobs.verify(target, source)
+
+    @server.tool()
+    def slicerx_diff(baseline: str, candidate: str) -> dict:
+        """Compare two sliced 3MF plates inside the workspace."""
+        return jobs.diff(baseline, candidate)
+
+    return server
+
 
 def main():
     with from_environment() as jobs:
-        server=FastMCP("SlicerX")
-        @server.tool()
-        def slicerx_submit(input: str, orientations: list[str] | None = None, objective: str = "balanced",
-                           machine: str | None=None, process: str | None=None, filament: str | None=None,
-                           timeout: int=180, allow_warnings: bool=False, search: str="orientation",
-                           budget: int=18, allow_tradeoffs: bool=False) -> dict:
-            """Start offline slicing and orientation comparison. Paths are workspace-relative. Never sends a print job."""
-            return jobs.submit(input,orientations,objective,machine,process,filament,timeout,allow_warnings,search,budget,allow_tradeoffs)
-        @server.tool()
-        def slicerx_status(job_id: str) -> dict:
-            """Get queued/running/completed job and report. Poll until terminal."""
-            return jobs.status(job_id)
-        @server.tool()
-        def slicerx_inspect(path: str) -> dict:
-            """Read and validate a sliced 3MF file inside the workspace."""
-            return jobs.inspect(path)
-        server.run(transport="stdio")
+        build_server(jobs).run(transport="stdio")
 
-if __name__=="__main__":main()
+
+if __name__ == "__main__":
+    main()
