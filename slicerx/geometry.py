@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import math
 import posixpath
+import re
+import struct
+import time
 import zipfile
 from xml.etree import ElementTree as ET
 from pathlib import Path
@@ -189,13 +192,483 @@ def inspect_geometry(path:Path, *, require_on_bed:bool=True):
     except (OSError,ValueError,TypeError,KeyError,zipfile.BadZipFile,ET.ParseError) as e:
         raise GeometryError(f"Cannot validate candidate geometry: {e}") from e
 
+ORIENTATION_ORDER = ("original", "x90", "x-90", "y90", "y-90", "x180")
 ROTATIONS = {
+    "original": IDENTITY,
     "x90": (1,0,0,0,0,1,0,-1,0,0,0,0),
     "x-90": (1,0,0,0,0,-1,0,1,0,0,0,0),
     "y90": (0,0,-1,0,1,0,1,0,0,0,0,0),
     "y-90": (0,0,1,0,1,0,-1,0,0,0,0,0),
     "x180": (1,0,0,0,-1,0,0,0,-1,0,0,0),
 }
+
+COS45_EPS = math.cos(math.radians(45.0)) + 1e-6
+BOTTOM_DOT = 0.95
+BOTTOM_TOL_MM = 0.3
+_OBJ_ALIAS = {"time": "fast", "material": "cheap", "waste": "low-waste"}
+_VERT_RE = re.compile(rb'x="([^"]+)"\s+y="([^"]+)"\s+z="([^"]+)"')
+_TRI_RE = re.compile(rb'v1="(\d+)"\s+v2="(\d+)"\s+v3="(\d+)"')
+_ASCII_VERT_RE = re.compile(
+    rb"vertex\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+"
+    rb"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+"
+    rb"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
+)
+
+
+def _fallback_ranking(norm_objective: str, elapsed_ms: float) -> dict:
+    return {
+        "objective": norm_objective,
+        "total_triangles": 0,
+        "sampled_triangles": 0,
+        "elapsed_ms": round(elapsed_ms, 1),
+        "recommended_order": list(ORIENTATION_ORDER),
+        "orientations": [
+            {
+                "orientation": name,
+                "score": 0.0,
+                "bottom_contact_area_mm2": 0.0,
+                "overhang_area_ratio": 0.0,
+                "z_height_mm": 0.0,
+                "footprint_ratio": 0.0,
+            }
+            for name in ORIENTATION_ORDER
+        ],
+    }
+
+
+def _accumulate_item_triangles(tri_iter, bounds, bottom, overhang):
+    """Single-pass accumulation for all 6 cardinal orientations on one item.
+
+    tri_iter yields (x0,y0,z0, x1,y1,z1, x2,y2,z2, scale).
+    bounds is (xmin, ymin, zmin, xmax, ymax, zmax).
+    Returns total_area for this item.
+    """
+    xmin, ymin, zmin, xmax, ymax, zmax = bounds
+    zmin_t = zmin + BOTTOM_TOL_MM
+    zmax_t = zmax - BOTTOM_TOL_MM
+    ymin_t = ymin + BOTTOM_TOL_MM
+    ymax_t = ymax - BOTTOM_TOL_MM
+    xmin_t = xmin + BOTTOM_TOL_MM
+    xmax_t = xmax - BOTTOM_TOL_MM
+    total_area = 0.0
+    sqrt = math.sqrt
+    cos45 = COS45_EPS
+    bdot = BOTTOM_DOT
+
+    for x0, y0, z0, x1, y1, z1, x2, y2, z2, scale in tri_iter:
+        ux, uy, uz = x1 - x0, y1 - y0, z1 - z0
+        vx, vy, vz = x2 - x0, y2 - y0, z2 - z0
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        mag = sqrt(nx * nx + ny * ny + nz * nz)
+        if mag <= 1e-12:
+            continue
+        area = 0.5 * mag * scale
+        total_area += area
+        inv = 1.0 / mag
+        nx *= inv
+        ny *= inv
+        nz *= inv
+
+        # 0: original (down = -Z, bed at zmin)
+        if -nz > cos45:
+            if -nz > bdot and z0 <= zmin_t and z1 <= zmin_t and z2 <= zmin_t:
+                bottom[0] += area
+            elif z0 > zmin_t or z1 > zmin_t or z2 > zmin_t:
+                overhang[0] += area
+        # 5: x180 (down = +Z, bed at zmax)
+        elif nz > cos45:
+            if nz > bdot and z0 >= zmax_t and z1 >= zmax_t and z2 >= zmax_t:
+                bottom[5] += area
+            elif z0 < zmax_t or z1 < zmax_t or z2 < zmax_t:
+                overhang[5] += area
+
+        # 1: x90 (down = -Y, bed at ymin)
+        if -ny > cos45:
+            if -ny > bdot and y0 <= ymin_t and y1 <= ymin_t and y2 <= ymin_t:
+                bottom[1] += area
+            elif y0 > ymin_t or y1 > ymin_t or y2 > ymin_t:
+                overhang[1] += area
+        # 2: x-90 (down = +Y, bed at ymax)
+        elif ny > cos45:
+            if ny > bdot and y0 >= ymax_t and y1 >= ymax_t and y2 >= ymax_t:
+                bottom[2] += area
+            elif y0 < ymax_t or y1 < ymax_t or y2 < ymax_t:
+                overhang[2] += area
+
+        # 3: y90 (down = +X, bed at xmax)
+        if nx > cos45:
+            if nx > bdot and x0 >= xmax_t and x1 >= xmax_t and x2 >= xmax_t:
+                bottom[3] += area
+            elif x0 < xmax_t or x1 < xmax_t or x2 < xmax_t:
+                overhang[3] += area
+        # 4: y-90 (down = -X, bed at xmin)
+        elif -nx > cos45:
+            if -nx > bdot and x0 <= xmin_t and x1 <= xmin_t and x2 <= xmin_t:
+                bottom[4] += area
+            elif x0 > xmin_t or x1 > xmin_t or x2 > xmin_t:
+                overhang[4] += area
+
+    return total_area
+
+
+def _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget):
+    """Return (vertices, sampled_tris, total_tri_count) for a single 3MF object leaf."""
+    if kind == "et":
+        obj = objs.get(oid)
+        if obj is None:
+            raise GeometryError(f"Missing object ID: {oid}")
+        mesh = obj.find(CORE + "mesh")
+        if mesh is None:
+            raise GeometryError(f"Object {oid} has no mesh")
+        vs_el = mesh.find(CORE + "vertices")
+        ts_el = mesh.find(CORE + "triangles")
+        if vs_el is None or ts_el is None:
+            raise GeometryError("Incomplete mesh")
+        vs = [(float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])) for v in vs_el.findall(CORE + "vertex")]
+        ts_list = ts_el.findall(CORE + "triangle")
+        nt = len(ts_list)
+        if not vs or nt == 0:
+            raise GeometryError("Empty mesh")
+        step = max(1, nt // max(1, leaf_budget))
+        tris = [(int(tr.attrib["v1"]), int(tr.attrib["v2"]), int(tr.attrib["v3"])) for tr in ts_list[::step]]
+        return vs, tris, nt
+
+    # Large raw .model file without <components>: fast bytes.find + strided regex
+    obj_match = re.search(rb'<object\b[^>]*\bid=["\']' + re.escape(oid.encode()) + rb'["\'][^>]*>', raw)
+    if obj_match is None:
+        raise GeometryError(f"Missing object ID in model XML: {oid}")
+    obj_end = raw.find(b"</object>", obj_match.end())
+    if obj_end == -1:
+        raise GeometryError(f"Malformed object XML: {oid}")
+    obj_slice = raw[obj_match.start():obj_end + len(b"</object>")]
+
+    v_s = obj_slice.find(b"<vertices")
+    v_e = obj_slice.find(b"</vertices>", v_s) if v_s != -1 else -1
+    t_s = obj_slice.find(b"<triangles", v_e if v_e != -1 else 0)
+    t_open_end = obj_slice.find(b">", t_s) if t_s != -1 else -1
+    t_e = obj_slice.find(b"</triangles>", t_open_end) if t_open_end != -1 else -1
+    if v_s == -1 or v_e == -1 or t_s == -1 or t_open_end == -1 or t_e == -1:
+        raise GeometryError("Incomplete mesh in model XML")
+
+    def _et_fallback():
+        m_open = re.search(rb"<model\b[^>]*>", raw)
+        open_tag = m_open.group(0) if m_open else b'<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        root = ET.fromstring(open_tag + b"<resources>" + obj_slice + b"</resources></model>")
+        obj_el = root.find(CORE + "resources").find(CORE + "object")
+        mesh_el = obj_el.find(CORE + "mesh")
+        fvs = [(float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])) for v in mesh_el.find(CORE + "vertices").findall(CORE + "vertex")]
+        fts_list = mesh_el.find(CORE + "triangles").findall(CORE + "triangle")
+        fnt = len(fts_list)
+        if not fvs or fnt == 0:
+            raise GeometryError("Empty mesh")
+        fstep = max(1, fnt // max(1, leaf_budget))
+        ftris = [(int(tr.attrib["v1"]), int(tr.attrib["v2"]), int(tr.attrib["v3"])) for tr in fts_list[::fstep]]
+        return fvs, ftris, fnt
+
+    vs_raw = obj_slice[v_s:v_e]
+    ts_raw = obj_slice[t_open_end + 1:t_e]
+    vs = [(float(x), float(y), float(z)) for x, y, z in _VERT_RE.findall(vs_raw)]
+    if not vs:
+        return _et_fallback()
+
+    parts = ts_raw.split(b"<triangle")[1:]
+    nt = len(parts)
+    if nt == 0:
+        raise GeometryError("Empty mesh")
+    step = max(1, nt // max(1, leaf_budget))
+    sampled_parts = parts[::step]
+    sampled_bytes = b"<triangle".join(sampled_parts)
+    tris = [(int(a), int(b), int(c)) for a, b, c in _TRI_RE.findall(sampled_bytes)]
+    if len(tris) != len(sampled_parts):
+        return _et_fallback()
+    return vs, tris, nt
+
+
+def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_tris: int = 40000) -> dict:
+    """Fast deterministic single-pass pre-ranker over the 6 cardinal orientations.
+
+    Uses R^T @ (0, 0, -1) axis equivalence to evaluate bottom contact area,
+    overhang area ratio (> 45 deg), Z height, and footprint ratio without
+    rotating all vertices 6 times.
+    """
+    t0 = time.perf_counter()
+    source = Path(source)
+    norm_obj = _OBJ_ALIAS.get(objective, objective)
+    if norm_obj not in ("balanced", "fast", "cheap", "low-waste"):
+        raise ValueError(f"Unknown objective: {objective}")
+    if type(max_sample_tris) is not int or max_sample_tris < 1:
+        raise ValueError("max_sample_tris must be a positive integer")
+
+    ext = source.suffix.lower()
+    bottom = [0.0] * 6
+    overhang = [0.0] * 6
+    xy_areas = [0.0] * 6
+    z_heights = [0.0] * 6
+    total_area = 0.0
+    total_triangles = 0
+    sampled_triangles = 0
+
+    if ext == ".stl":
+        size = source.stat().st_size
+        is_binary = False
+        count = 0
+        if size >= 84:
+            with source.open("rb") as f:
+                f.seek(80)
+                count = struct.unpack("<I", f.read(4))[0]
+            if size == 84 + 50 * count:
+                is_binary = True
+        if is_binary:
+            if count == 0:
+                return _fallback_ranking(norm_obj, (time.perf_counter() - t0) * 1000.0)
+            data = source.read_bytes()
+            step = max(1, count // max_sample_tris)
+            indices = range(0, count, step)
+            unpack = struct.unpack_from
+            scale = count / len(indices)
+            xmin = ymin = zmin = float("inf")
+            xmax = ymax = zmax = -float("inf")
+            tris = []
+            for idx in indices:
+                x0, y0, z0, x1, y1, z1, x2, y2, z2 = unpack("<9f", data, 84 + idx * 50 + 12)
+                if not all(math.isfinite(c) for c in (x0, y0, z0, x1, y1, z1, x2, y2, z2)):
+                    continue
+                if x0 < xmin: xmin = x0
+                if x0 > xmax: xmax = x0
+                if x1 < xmin: xmin = x1
+                if x1 > xmax: xmax = x1
+                if x2 < xmin: xmin = x2
+                if x2 > xmax: xmax = x2
+                if y0 < ymin: ymin = y0
+                if y0 > ymax: ymax = y0
+                if y1 < ymin: ymin = y1
+                if y1 > ymax: ymax = y1
+                if y2 < ymin: ymin = y2
+                if y2 > ymax: ymax = y2
+                if z0 < zmin: zmin = z0
+                if z0 > zmax: zmax = z0
+                if z1 < zmin: zmin = z1
+                if z1 > zmax: zmax = z1
+                if z2 < zmin: zmin = z2
+                if z2 > zmax: zmax = z2
+                tris.append((x0, y0, z0, x1, y1, z1, x2, y2, z2, scale))
+            if not tris:
+                return _fallback_ranking(norm_obj, (time.perf_counter() - t0) * 1000.0)
+            total_triangles = count
+            sampled_triangles = len(tris)
+            dx, dy, dz = max(1e-6, xmax - xmin), max(1e-6, ymax - ymin), max(1e-6, zmax - zmin)
+            total_area = _accumulate_item_triangles(tris, (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang)
+            xy_areas = [dx * dy, dx * dz, dx * dz, dy * dz, dy * dz, dx * dy]
+            z_heights = [dz, dy, dy, dx, dx, dz]
+        else:
+            raw = source.read_bytes()[:MAX_MODEL_XML]
+            verts = _ASCII_VERT_RE.findall(raw)
+            nt = len(verts) // 3
+            if nt == 0:
+                return _fallback_ranking(norm_obj, (time.perf_counter() - t0) * 1000.0)
+            step = max(1, nt // max_sample_tris)
+            indices = range(0, nt, step)
+            scale = nt / len(indices)
+            xmin = ymin = zmin = float("inf")
+            xmax = ymax = zmax = -float("inf")
+            tris = []
+            for idx in indices:
+                b = idx * 3
+                x0, y0, z0 = float(verts[b][0]), float(verts[b][1]), float(verts[b][2])
+                x1, y1, z1 = float(verts[b + 1][0]), float(verts[b + 1][1]), float(verts[b + 1][2])
+                x2, y2, z2 = float(verts[b + 2][0]), float(verts[b + 2][1]), float(verts[b + 2][2])
+                if not all(math.isfinite(c) for c in (x0, y0, z0, x1, y1, z1, x2, y2, z2)):
+                    continue
+                if x0 < xmin: xmin = x0
+                if x0 > xmax: xmax = x0
+                if x1 < xmin: xmin = x1
+                if x1 > xmax: xmax = x1
+                if x2 < xmin: xmin = x2
+                if x2 > xmax: xmax = x2
+                if y0 < ymin: ymin = y0
+                if y0 > ymax: ymax = y0
+                if y1 < ymin: ymin = y1
+                if y1 > ymax: ymax = y1
+                if y2 < ymin: ymin = y2
+                if y2 > ymax: ymax = y2
+                if z0 < zmin: zmin = z0
+                if z0 > zmax: zmax = z0
+                if z1 < zmin: zmin = z1
+                if z1 > zmax: zmax = z1
+                if z2 < zmin: zmin = z2
+                if z2 > zmax: zmax = z2
+                tris.append((x0, y0, z0, x1, y1, z1, x2, y2, z2, scale))
+            if not tris:
+                return _fallback_ranking(norm_obj, (time.perf_counter() - t0) * 1000.0)
+            total_triangles = nt
+            sampled_triangles = len(tris)
+            dx, dy, dz = max(1e-6, xmax - xmin), max(1e-6, ymax - ymin), max(1e-6, zmax - zmin)
+            total_area = _accumulate_item_triangles(tris, (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang)
+            xy_areas = [dx * dy, dx * dz, dx * dz, dy * dz, dy * dz, dx * dy]
+            z_heights = [dz, dy, dy, dx, dx, dz]
+    elif ext == ".3mf":
+        with zipfile.ZipFile(source) as z:
+            parsed_headers = {}
+            nodes = 0
+
+            def get_model(name):
+                if name in parsed_headers:
+                    return parsed_headers[name]
+                info = z.getinfo(name)
+                if info.file_size > MAX_MODEL_XML:
+                    raise GeometryError(f"3MF geometry too large to validate: {name}")
+                raw = z.read(info)
+                if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                    raise GeometryError("Invalid model XML")
+                if len(raw) < 2_000_000 or b"<components" in raw:
+                    r = ET.fromstring(raw)
+                    if r.get("unit", "millimeter") != "millimeter":
+                        raise GeometryError("Only millimeter 3MF models supported")
+                    res = r.find(CORE + "resources")
+                    if res is None:
+                        raise GeometryError("Missing resources")
+                    objs = {o.get("id"): o for o in res.findall(CORE + "object")}
+                    if len(objs) != len(res.findall(CORE + "object")):
+                        raise GeometryError("Duplicate object ID")
+                    parsed_headers[name] = ("et", objs, raw, r)
+                else:
+                    parsed_headers[name] = ("raw", None, raw, None)
+                return parsed_headers[name]
+
+            def walk(name, oid, t, stack, leaves):
+                nonlocal nodes
+                nodes += 1
+                if nodes > 5000 or len(stack) > 40 or (name, oid) in stack:
+                    raise GeometryError("Invalid component graph")
+                kind, objs, _raw, _r = get_model(name)
+                if kind == "et":
+                    obj = objs[oid]
+                    cs = obj.find(CORE + "components")
+                    if cs is not None:
+                        for c in cs.findall(CORE + "component"):
+                            target = c.get(PROD + "path", name)
+                            target = (
+                                target.lstrip("/")
+                                if target.startswith("/")
+                                else (name if target == name else posixpath.normpath(posixpath.join(posixpath.dirname(name), target)))
+                            )
+                            if not target.startswith("3D/") or ".." in target.split("/"):
+                                raise GeometryError("Unsupported component path")
+                            walk(target, c.attrib["objectid"], _compose(_transform(c.get("transform")), t), stack + [(name, oid)], leaves)
+                        return
+                leaves.append((name, oid, t))
+
+            _, _, _, root = get_model("3D/3dmodel.model")
+            build = root.find(CORE + "build")
+            if build is None:
+                raise GeometryError("No build")
+            items = [it for it in build.findall(CORE + "item") if it.get("printable", "1") in ("1", "true")]
+            if not items:
+                return _fallback_ranking(norm_obj, (time.perf_counter() - t0) * 1000.0)
+
+            item_leaves = []
+            for it in items:
+                leaves = []
+                walk("3D/3dmodel.model", it.attrib["objectid"], _transform(it.get("transform")), [], leaves)
+                item_leaves.append(leaves)
+
+            total_leaf_count = max(1, sum(len(ls) for ls in item_leaves))
+            leaf_budget = max(1, max_sample_tris // total_leaf_count)
+
+            for leaves in item_leaves:
+                meshes = []
+                xmin = ymin = zmin = float("inf")
+                xmax = ymax = zmax = -float("inf")
+                for name, oid, t in leaves:
+                    kind, objs, raw, _r = get_model(name)
+                    vs, tris, nt = _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget)
+                    if t != IDENTITY:
+                        t00, t01, t02, t10, t11, t12, t20, t21, t22, tx, ty, tz = t
+                        vs = [
+                            (x * t00 + y * t10 + z * t20 + tx,
+                             x * t01 + y * t11 + z * t21 + ty,
+                             x * t02 + y * t12 + z * t22 + tz)
+                            for x, y, z in vs
+                        ]
+                    for x, y, z in vs:
+                        if x < xmin: xmin = x
+                        if x > xmax: xmax = x
+                        if y < ymin: ymin = y
+                        if y > ymax: ymax = y
+                        if z < zmin: zmin = z
+                        if z > zmax: zmax = z
+                    total_triangles += nt
+                    sampled_triangles += len(tris)
+                    meshes.append((vs, tris, nt / max(1, len(tris))))
+
+                if not meshes or not all(math.isfinite(v) for v in (xmin, ymin, zmin, xmax, ymax, zmax)):
+                    continue
+                dx, dy, dz = max(1e-6, xmax - xmin), max(1e-6, ymax - ymin), max(1e-6, zmax - zmin)
+                item_xy = (dx * dy, dx * dz, dx * dz, dy * dz, dy * dz, dx * dy)
+                item_zh = (dz, dy, dy, dx, dx, dz)
+                for i in range(6):
+                    xy_areas[i] += item_xy[i]
+                    if item_zh[i] > z_heights[i]:
+                        z_heights[i] = item_zh[i]
+
+                def _gen():
+                    for vs, tris, scale in meshes:
+                        for i0, i1, i2 in tris:
+                            x0, y0, z0 = vs[i0]
+                            x1, y1, z1 = vs[i1]
+                            x2, y2, z2 = vs[i2]
+                            yield (x0, y0, z0, x1, y1, z1, x2, y2, z2, scale)
+
+                total_area += _accumulate_item_triangles(_gen(), (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang)
+    else:
+        raise ValueError("Unsupported input extension")
+
+    if total_triangles == 0 or total_area <= 1e-12:
+        return _fallback_ranking(norm_obj, (time.perf_counter() - t0) * 1000.0)
+
+    max_bottom = max(bottom)
+    min_z = min(z_heights) if min(z_heights) > 1e-9 else 1.0
+    if norm_obj == "low-waste":
+        w_contact, w_fp, w_ov, w_z = 0.15, 0.10, 0.25, 0.50
+    elif norm_obj == "fast":
+        w_contact, w_fp, w_ov, w_z = 0.25, 0.15, 0.35, 0.25
+    else:
+        w_contact, w_fp, w_ov, w_z = 0.30, 0.20, 0.35, 0.15
+
+    entries = []
+    for i, name in enumerate(ORIENTATION_ORDER):
+        contact_norm = (bottom[i] / max_bottom) if max_bottom > 1e-9 else 0.0
+        fp_ratio = min(1.0, bottom[i] / max(1e-6, xy_areas[i]))
+        ov_ratio = overhang[i] / max(1e-6, total_area)
+        z_eff = min_z / max(1e-6, z_heights[i])
+        score = (
+            w_contact * contact_norm
+            + w_fp * fp_ratio
+            + w_ov * (1.0 - min(1.0, ov_ratio * 2.0))
+            + w_z * z_eff
+        )
+        entries.append({
+            "orientation": name,
+            "score": round(score, 4),
+            "bottom_contact_area_mm2": round(bottom[i], 2),
+            "overhang_area_ratio": round(ov_ratio, 4),
+            "z_height_mm": round(z_heights[i], 2),
+            "footprint_ratio": round(fp_ratio, 4),
+        })
+
+    order_idx = {n: i for i, n in enumerate(ORIENTATION_ORDER)}
+    entries.sort(key=lambda e: (-round(e["score"], 6), order_idx[e["orientation"]]))
+    recommended_order = ["original", *(e["orientation"] for e in entries if e["orientation"] != "original")]
+    return {
+        "objective": norm_obj,
+        "total_triangles": total_triangles,
+        "sampled_triangles": sampled_triangles,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "recommended_order": recommended_order,
+        "orientations": entries,
+    }
 
 def _compute_item_bounds(z, root, items, selected_indices):
     """Compute world-space AABBs for selected build items (vertices only)."""

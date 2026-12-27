@@ -20,6 +20,7 @@ from .engine import (
     diff_slices,
     export_candidate,
     inspect_source,
+    normalize_constraints,
     normalize_warning_policy,
     optimize,
     verify_target,
@@ -34,8 +35,13 @@ __all__ = ["locate_engine", "main"]
 
 def _add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("input", type=Path)
-    parser.add_argument("--objective", choices=sorted(OBJECTIVES), default="balanced")
-    parser.add_argument("--orientations", nargs="+", choices=list(ORIENTATIONS), default=list(ORIENTATIONS))
+    parser.add_argument(
+        "--objective",
+        choices=sorted(OBJECTIVES),
+        default="balanced",
+        help="Optimization objective: balanced (default), fast, cheap, low-waste (aliases: time, material, waste)",
+    )
+    parser.add_argument("--orientations", nargs="+", choices=list(ORIENTATIONS), default=None)
     parser.add_argument("--machine", type=Path)
     parser.add_argument("--process", type=Path)
     parser.add_argument("--filament", type=Path)
@@ -67,6 +73,28 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
         "--allow-tradeoffs",
         action="store_true",
         help="Rank support, infill, layer and sequential changes for review; does not certify quality",
+    )
+    parser.add_argument(
+        "--lock-z",
+        action="store_true",
+        help="Forbid X/Y tilts in Stage 1 (only original; Z-plane rotation allowed in Stage 2)",
+    )
+    parser.add_argument(
+        "--no-supports",
+        action="store_true",
+        help="Require support_grams <= 0.01g for winner and review_alternative",
+    )
+    parser.add_argument(
+        "--max-time",
+        type=float,
+        default=None,
+        help="Maximum allowed print time in seconds (> 0)",
+    )
+    parser.add_argument(
+        "--max-waste",
+        type=float,
+        default=None,
+        help="Maximum allowed AMS waste (flush + tower) in grams (>= 0)",
     )
 
 
@@ -114,7 +142,7 @@ def _run_with_receipt(
     filament,
     args: argparse.Namespace,
     expected_plan: tuple[str, str] | None = None,
-    is_legacy_plan: bool = False,
+    plan_compat: str = "v04",
 ) -> int:
     validate_request_id(request_id)
     _validate_workers(workers)
@@ -177,8 +205,13 @@ def _run_with_receipt(
             budget=plan["budget"],
             allow_tradeoffs=plan["allow_tradeoffs"],
             workers=workers,
+            lock_z=plan.get("lock_z", False),
+            no_supports=plan.get("no_supports", False),
+            max_time=plan.get("max_time"),
+            max_waste=plan.get("max_waste"),
             _expected_plan=expected_plan,
-            _legacy_v02_plan=is_legacy_plan,
+            _plan_compat=plan_compat,
+            _orientation_ranking=plan.get("orientation_ranking"),
         )
         status = "complete" if report.get("winner") else "no_winner"
         store.finish(request_id, status, result_summary=compact_report(report), error=None)
@@ -192,7 +225,7 @@ def _run_with_receipt(
         raise
 
 
-def _load_plan(plan_file: Path) -> tuple[dict, dict, bool]:
+def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
     raw = json.loads(plan_file.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Plan file must contain a JSON object")
@@ -211,18 +244,36 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, bool]:
     missing = [key for key in required if key not in raw]
     if missing:
         raise ValueError(f"Plan file missing required fields: {', '.join(missing)}")
-    if "warning_policy" in raw:
-        raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
-        is_legacy = False
-    else:
+    constraint_keys = ("lock_z", "no_supports", "max_time", "max_waste")
+    if "warning_policy" not in raw:
         if type(raw["allow_warnings"]) is not bool:
             raise ValueError("Invalid ranking flags")
         raw["warning_policy"] = "allow" if raw["allow_warnings"] else "strict"
-        is_legacy = True
+        raw["lock_z"] = False
+        raw["no_supports"] = False
+        raw["max_time"] = None
+        raw["max_waste"] = None
+        compat = "v02"
+    elif not any(key in raw for key in constraint_keys):
+        raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
+        raw["lock_z"] = False
+        raw["no_supports"] = False
+        raw["max_time"] = None
+        raw["max_waste"] = None
+        compat = "v03"
+    else:
+        raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
+        raw["lock_z"], raw["no_supports"], raw["max_time"], raw["max_waste"] = normalize_constraints(
+            raw.get("lock_z", False),
+            raw.get("no_supports", False),
+            raw.get("max_time"),
+            raw.get("max_waste"),
+        )
+        compat = "v04"
     profiles = raw.get("profiles") or {}
     if not isinstance(profiles, dict):
         raise ValueError("Plan profiles must be a JSON object")
-    return raw, profiles, is_legacy
+    return raw, profiles, compat
 
 
 def _handle_jobs(args: argparse.Namespace) -> int:
@@ -398,6 +449,10 @@ def main(argv=None):
                 search=args.search,
                 budget=args.budget,
                 allow_tradeoffs=args.allow_tradeoffs,
+                lock_z=args.lock_z,
+                no_supports=args.no_supports,
+                max_time=args.max_time,
+                max_waste=args.max_waste,
             )
             if args.save_plan:
                 saved_plan = {
@@ -428,6 +483,10 @@ def main(argv=None):
                     search=args.search,
                     budget=args.budget,
                     allow_tradeoffs=args.allow_tradeoffs,
+                    lock_z=args.lock_z,
+                    no_supports=args.no_supports,
+                    max_time=args.max_time,
+                    max_waste=args.max_waste,
                 )
                 _print(plan, args)
                 return 0
@@ -448,6 +507,10 @@ def main(argv=None):
                     search=args.search,
                     budget=args.budget,
                     allow_tradeoffs=args.allow_tradeoffs,
+                    lock_z=args.lock_z,
+                    no_supports=args.no_supports,
+                    max_time=args.max_time,
+                    max_waste=args.max_waste,
                 )
                 return _run_with_receipt(
                     request_id=args.request_id,
@@ -476,6 +539,10 @@ def main(argv=None):
                 allow_tradeoffs=args.allow_tradeoffs,
                 workers=args.workers,
                 warning_policy=args.warning_policy,
+                lock_z=args.lock_z,
+                no_supports=args.no_supports,
+                max_time=args.max_time,
+                max_waste=args.max_waste,
             )
             _print(report, args)
             return 0 if report["winner"] else 3
@@ -486,7 +553,7 @@ def main(argv=None):
                 raise ValueError("--request-id is required for execute")
             validate_request_id(args.request_id)
             _validate_workers(args.workers)
-            plan, profiles, is_legacy = _load_plan(args.plan)
+            plan, profiles, plan_compat = _load_plan(args.plan)
             return _run_with_receipt(
                 request_id=args.request_id,
                 plan=plan,
@@ -497,7 +564,7 @@ def main(argv=None):
                 filament=profiles.get("filament"),
                 args=args,
                 expected_plan=(plan["input_sha256"], plan["params_sha256"]),
-                is_legacy_plan=is_legacy,
+                plan_compat=plan_compat,
             )
         if args.action == "verify":
             result = verify_target(args.target, args.source)

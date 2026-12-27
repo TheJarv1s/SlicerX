@@ -23,16 +23,17 @@ class Variant:
     item_index:int|None=None
     orientation:str="original"
 
-def plan_variants(base,search,budget):
+def plan_variants(base,search,budget,*,lock_z:bool=False):
     if search not in SEARCH_MODES:raise ValueError("Invalid search mode")
     if not isinstance(budget,int) or isinstance(budget,bool) or not 0<=budget<=32:raise ValueError("Invalid search budget")
     p=base.profile
     layout=[Variant("layout-rotate","layout",arrange="rotate")]
     if base.object_count>1:
         layout += [Variant("layout-sequential","layout",overrides={"print_sequence":"by object"},review_required=True)]
-        for idx in range(min(2,base.object_count)):
-            for o in ("x90","y90"):
-                layout.append(Variant(f"item{idx+1}-{o}","layout",item_index=idx,orientation=o))
+        if not lock_z:
+            for idx in range(min(2,base.object_count)):
+                for o in ("x90","y90"):
+                    layout.append(Variant(f"item{idx+1}-{o}","layout",item_index=idx,orientation=o))
     support=[]
     for support_type,suffix in (("tree(auto)","tree"),("normal(auto)","normal")):
         opts={"enable_support":"1","support_type":support_type}
@@ -111,11 +112,36 @@ def validate_variant(base,actual,variant):
         if not same_item_dimensions(base.geometry,actual.geometry,orientations,allow_inplane_rotation=True):
             raise SliceError("Per-object rotation changed expected dimensions")
 
-def rank_candidates(candidates,objective,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
-    return select_winner(candidates,objective,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
+def rank_candidates(
+    candidates,
+    objective,
+    allow_warnings=False,
+    allow_tradeoffs=False,
+    *,
+    warning_policy=None,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+):
+    return select_winner(
+        candidates, objective, allow_warnings, allow_tradeoffs,
+        warning_policy=warning_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+    )
 
-def pareto(candidates,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
-    valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
+def pareto(
+    candidates,
+    allow_warnings=False,
+    allow_tradeoffs=False,
+    *,
+    warning_policy=None,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+):
+    valid = eligible_candidates(
+        candidates, allow_warnings, allow_tradeoffs,
+        warning_policy=warning_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+    )
     return [c.orientation for c in valid if not any(
         o.metrics.seconds<=c.metrics.seconds and o.metrics.grams<=c.metrics.grams and
         (o.metrics.seconds<c.metrics.seconds or o.metrics.grams<c.metrics.grams) for o in valid if o is not c)]
