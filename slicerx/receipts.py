@@ -82,7 +82,12 @@ class ReceiptStore:
             else:
                 import fcntl
                 fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
     def _save(self, path, receipt):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.directory,
@@ -113,9 +118,9 @@ class ReceiptStore:
                        input_sha256=input_sha256, params_sha256=params_sha256,
                        output_dir=str(output_dir), result_summary=None, error=None)
         with self._locked():
-            try:
-                file = path.open("x", encoding="utf-8")
-            except FileExistsError:
+            if path.is_symlink():
+                raise ValueError("Invalid receipt path")
+            if path.exists():
                 saved = self._read(path)
                 if (saved["input_sha256"], saved["params_sha256"]) != (input_sha256, params_sha256):
                     raise ReceiptConflictError("Request ID used with different inputs or parameters")
@@ -127,10 +132,7 @@ class ReceiptStore:
                     saved.update(status="outcome-unknown", error="Owner process exited")
                     self._save(path, saved)
                 raise OutcomeUnknownError("Request outcome unknown")
-            with file:
-                json.dump(receipt, file, ensure_ascii=False)
-                file.flush()
-                os.fsync(file.fileno())
+            self._save(path, receipt)
         return receipt, False
 
     def finish(self, request_id, status, result_summary=None, error=None):
@@ -138,6 +140,8 @@ class ReceiptStore:
             raise ValueError("Invalid terminal receipt status")
         path = self._path(request_id)
         with self._locked():
+            if path.is_symlink():
+                raise ValueError("Invalid receipt path")
             receipt = self._read(path)
             if receipt["status"] != "running" or receipt["pid"] != os.getpid():
                 raise ReceiptConflictError("Request is not running in this process")

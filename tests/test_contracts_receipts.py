@@ -110,3 +110,18 @@ class ReceiptsTest(unittest.TestCase):
                 self.store.begin("dead", "input", "params", "out")
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "outcome-unknown")
 
+    def test_atomic_begin_and_failed_transition(self):
+        with patch("slicerx.receipts.json.dump", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.store.begin("atomic.begin", "input", "params", "out")
+        self.assertFalse((self.directory / "atomic.begin.json").exists())
+
+        self.store.begin("atomic.fail", "input", "params", "out")
+        closed = self.store.finish("atomic.fail", "failed", {"status": "failed", "error": "prep boom"}, error="prep boom")
+        self.assertEqual((closed["status"], closed["error"]), ("failed", "prep boom"))
+        saved, replay = ReceiptStore(self.directory).begin("atomic.fail", "input", "params", "other")
+        self.assertTrue(replay)
+        self.assertEqual((saved["status"], saved["error"]), ("failed", "prep boom"))
+        files = {p.name for p in self.directory.iterdir()}
+        self.assertEqual(files, {".lock", "atomic.fail.json"})
+

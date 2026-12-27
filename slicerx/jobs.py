@@ -33,6 +33,11 @@ def _write_json(path, value):
         tmp_path.unlink(missing_ok=True)
 
 
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 class Workspace:
     def __init__(self, path):
         self.root = Path(path).resolve()
@@ -91,6 +96,29 @@ class Jobs:
                                  timeout=timeout, allow_warnings=allow_warnings, search=search,
                                  budget=budget, allow_tradeoffs=allow_tradeoffs)
 
+    def _input_files(self, source, profiles):
+        files = {"input": source}
+        for key in ("machine", "process", "filament"):
+            path = profiles.get(key)
+            if path is not None:
+                files[key] = path
+        return files
+
+    def _snapshot_inputs(self, source, profiles):
+        digests = {}
+        for key, path in self._input_files(source, profiles).items():
+            resolved = path.resolve()
+            if not resolved.is_relative_to(self.workspace.root) or not resolved.is_file():
+                raise ValueError(f"Queued {key} file is missing or outside workspace")
+            digests[key] = _sha256(resolved)
+        return digests
+
+    def _verify_inputs(self, source, options, expected_digests):
+        actual = self._snapshot_inputs(source, options)
+        for key, digest in expected_digests.items():
+            if actual.get(key) != digest:
+                raise ValueError(f"Queued {key} file changed after submission")
+
     def submit(self, input, orientations=None, objective="balanced", machine=None, process=None,
                filament=None, timeout=180, allow_warnings=False, search="orientation", budget=18,
                allow_tradeoffs=False, request_id: str | None = None, workers: int = 1):
@@ -106,9 +134,13 @@ class Jobs:
             raise ValueError("Invalid worker count")
         options = dict(orientations=None if orientations is None else list(orientations), objective=objective, **profiles, timeout=timeout,
                        allow_warnings=allow_warnings, search=search, budget=budget, allow_tradeoffs=allow_tradeoffs)
+        expected_digests = self._snapshot_inputs(source, profiles)
         if request_id is not None:
             validate_request_id(request_id)
             plan = engine.build_plan(source, **options)
+            if (plan["input_sha256"] != expected_digests["input"]
+                    or self._snapshot_inputs(source, profiles) != expected_digests):
+                raise ValueError("Input or profile changed during submission")
             options["_expected_plan"] = (plan["input_sha256"], plan["params_sha256"])
             params = hashlib.sha256(f"{plan['params_sha256']}:{workers}".encode()).hexdigest()
         with self.lock:
@@ -117,27 +149,38 @@ class Jobs:
                 raise ValueError("Queue full")
             job = uuid.uuid4().hex
             directory = self._local(job)
+            now = _now()
+            state = dict(job_id=job, status="queued", request_id=request_id, pid=os.getpid(),
+                         created_at=now, updated_at=now, error=None)
             if request_id is not None:
                 self._local(".slicerx-receipts")
                 saved, replayed = self.receipts.begin(request_id, plan["input_sha256"], params, directory)
                 if replayed:
-                    summary = saved["result_summary"]
+                    summary = saved["result_summary"] or {}
                     if saved["status"] == "failed" and summary.get("status") == "failed":
                         return summary
-                    return self.status(saved["result_summary"]["job_id"])
-            now = _now()
-            state = dict(job_id=job, status="queued", request_id=request_id, pid=os.getpid(),
-                         created_at=now, updated_at=now, error=None)
+                    if "job_id" in summary:
+                        return self.status(summary["job_id"])
+                    return saved
             owns_directory = False
+            state_written = False
             try:
+                if len(self.futures) >= 8:
+                    raise ValueError("Queue full")
                 directory.mkdir()
                 owns_directory = True
                 _write_json(self._local(job, "state.json"), state)
-                if len(self.futures) >= 8:
-                    raise ValueError("Queue full")
-                self.futures[job] = self.pool.submit(self._run, state.copy(), source, options, workers)
-            except Exception as exc:
-                self._finish(state, "failed", str(exc), persist_state=owns_directory)
+                state_written = True
+                self.futures[job] = self.pool.submit(
+                    self._run, state.copy(), source, options, workers, expected_digests
+                )
+            except BaseException as exc:
+                if owns_directory and not state_written:
+                    try:
+                        directory.rmdir()
+                    except OSError:
+                        pass
+                self._finish(state, "failed", str(exc) or type(exc).__name__, persist_state=state_written)
                 raise
             return state
 
@@ -152,23 +195,29 @@ class Jobs:
                 summary = state if status == "failed" else {"job_id": state["job_id"]}
                 self.receipts.finish(state["request_id"], status, summary, error)
 
-    def _run(self, state, source, options, workers):
+    def _run(self, state, source, options, workers, expected_digests):
         job = state["job_id"]
-        error = None
+        status, error = "failed", "Job aborted before completion"
         try:
+            self._verify_inputs(source, options, expected_digests)
             with self.lock:
                 state.update(status="running", updated_at=_now())
                 _write_json(self._local(job, "state.json"), state)
             # optimize creates its output exclusively. Keep the durable state alongside it.
             report = optimize(source, self._local(job, "result"), self.exe, **options, workers=workers)
+            self._verify_inputs(source, options, expected_digests)
             path = self._local(job, "result", "report.json")
             if not path.is_file():
                 _write_json(path, report)
-            status = "complete" if report.get("winner") else "no_winner"
+            status, error = ("complete" if report.get("winner") else "no_winner"), None
         except Exception as exc:
             status, error = "failed", str(exc)
-        with self.lock:
-            self._finish(state, status, error)
+        except BaseException as exc:
+            status, error = "failed", str(exc) or type(exc).__name__
+            raise
+        finally:
+            with self.lock:
+                self._finish(state, status, error)
 
     def _result_dir(self, job):
         result = self._local(job, "result")
