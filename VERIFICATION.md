@@ -1,6 +1,6 @@
 # Verification
 
-Release 0.3.0 is validated with **104 offline unit tests** (zero `ResourceWarning`s) covering selection, archive and geometry validation, rotated 3MF grounding and in-plane Z-rotation checks, `--warning-policy {no-new,strict,allow}`, `review_alternative` highlighting, `slicerx export-candidate`, round-trip compatibility, tuning policy, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
+Release 0.4.0 is validated with **131 offline unit tests** (zero `ResourceWarning`s) covering selection, archive and geometry validation, color-aware 6-orientation pre-ranking, constraints (`--lock-z`, `--no-supports`, `--max-time`, `--max-waste`), first-layer G-code adhesion analysis and auto `adhesion-brim`, Stage 2 AMS waste optimization (`ams-flush-support`, `ams-flush-infill`, `ams-flush-multiplier`), rotated 3MF grounding and in-plane Z-rotation checks, `--warning-policy {no-new,strict,allow}`, `review_alternative` highlighting, `slicerx export-candidate`, round-trip compatibility, tuning policy, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
 
 - [AXI CLI specification and safety guarantees](docs/axi-cli.md)
 - [Project round-trip compatibility and Bambu-mode GUI verification](docs/project-roundtrip.md)
@@ -9,6 +9,14 @@ Release 0.3.0 is validated with **104 offline unit tests** (zero `ResourceWarnin
 - [Gothic Castle benchmark](docs/benchmark-castle.md)
 
 No physical printer was connected. Print estimates, material use, mesh preservation and safety-policy checks are not a physical print quality guarantee.
+
+## 0.4.0 release
+
+- 131 offline tests passed (`uv run --no-sync python -m unittest discover -s tests -v`).
+- Wave 1: single-pass 6-orientation geometric pre-ranker, objectives `{balanced,fast,cheap,low-waste}`, and constraints `--lock-z`, `--no-supports`, `--max-time`, `--max-waste`.
+- Wave 2: streaming first-layer G-code parser (`slicerx/adhesion.py`), `adhesion_risk` classification, `--allow-adhesion-risk` gating, and automatic `adhesion-brim` rescue candidate in Stage 2.
+- Wave 3: color-aware AMS pre-ranker (`paint_color` + `model_settings.config` extruders, `0.4 mm` axis bitmasks) and Stage 2 AMS waste candidates (`ams-flush-support`, `ams-flush-infill`, `ams-flush-multiplier`) with budget prioritization.
+- Verified live with OrcaSlicer 2.5.5 (`Knitted+Duck.3mf`, `AMS.3mf`, `NASA_DSS_Quadrapod`) and `scripts/smoke_transports.py` (MCP 7 tools + REST).
 
 ## 0.3.0 release
 

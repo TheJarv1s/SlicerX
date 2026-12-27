@@ -25,6 +25,11 @@ def build_server(jobs) -> FastMCP:
         request_id: str | None = None,
         workers: int = 1,
         warning_policy: str | None = None,
+        lock_z: bool = False,
+        no_supports: bool = False,
+        max_time: float | None = None,
+        max_waste: float | None = None,
+        allow_adhesion_risk: bool = False,
     ) -> dict:
         """Start offline slicing and orientation comparison. Paths are workspace-relative. Never sends a print job."""
         result = jobs.submit(
@@ -42,6 +47,11 @@ def build_server(jobs) -> FastMCP:
             request_id=request_id,
             workers=workers,
             warning_policy=warning_policy,
+            lock_z=lock_z,
+            no_supports=no_supports,
+            max_time=max_time,
+            max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
         )
         return compact_job(result) if isinstance(result.get("report"), dict) else result
 
@@ -76,6 +86,11 @@ def build_server(jobs) -> FastMCP:
         budget: int = 18,
         allow_tradeoffs: bool = False,
         warning_policy: str | None = None,
+        lock_z: bool = False,
+        no_supports: bool = False,
+        max_time: float | None = None,
+        max_waste: float | None = None,
+        allow_adhesion_risk: bool = False,
     ) -> dict:
         """Validate workspace inputs and plan candidate slices without executing OrcaSlicer."""
         return jobs.plan(
@@ -91,6 +106,11 @@ def build_server(jobs) -> FastMCP:
             budget=budget,
             allow_tradeoffs=allow_tradeoffs,
             warning_policy=warning_policy,
+            lock_z=lock_z,
+            no_supports=no_supports,
+            max_time=max_time,
+            max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
         )
 
     @server.tool()

@@ -72,6 +72,8 @@ def compact_metrics(metrics: dict) -> dict:
                 has_int = True
         if has_int:
             out["triangles"] = total
+    if isinstance(metrics.get("first_layer"), dict):
+        out["first_layer"] = metrics["first_layer"]
     if "error" in metrics and metrics["error"] is not None:
         out["error"] = metrics["error"]
     return out
@@ -106,6 +108,18 @@ def _compact_candidate(candidate: dict) -> dict:
         entry["warnings"] = list(candidate.get("warnings") or [])
     entry["inherited_warnings"] = list(candidate.get("inherited_warnings") or [])
     entry["warnings_added"] = list(candidate.get("warnings_added") or [])
+    entry["constraint_violations"] = list(candidate.get("constraint_violations") or [])
+    fl = candidate.get("first_layer")
+    if fl is None and isinstance(m, dict):
+        fl = m.get("first_layer")
+    if isinstance(fl, dict):
+        entry["first_layer"] = fl
+    if "adhesion_risk" in candidate and candidate["adhesion_risk"] is not None:
+        entry["adhesion_risk"] = candidate["adhesion_risk"]
+    if candidate.get("adhesion_reasons"):
+        entry["adhesion_reasons"] = list(candidate["adhesion_reasons"])
+    if candidate.get("adhesion_blocked"):
+        entry["adhesion_blocked"] = True
     return entry
 
 
@@ -159,11 +173,17 @@ def compact_report(report: dict) -> dict:
                 "seconds",
                 "grams",
                 "support_grams",
+                "flush_grams",
                 "waste_grams",
+                "waste_saved_percent",
                 "changes",
+                "note",
                 "sliced_3mf",
                 "vs_baseline",
                 "vs_winner",
+                "adhesion_risk",
+                "adhesion_reasons",
+                "adhesion_blocked",
             )
             if k in alt and alt[k] is not None
         }
@@ -171,6 +191,13 @@ def compact_report(report: dict) -> dict:
         out["review_alternative"] = compact_alt
     if "warning_policy" in report:
         out["warning_policy"] = report["warning_policy"]
+    if "objective" in report:
+        out["objective"] = report["objective"]
+    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk"):
+        if c_key in report:
+            out[c_key] = report[c_key]
+    if isinstance(report.get("orientation_ranking"), dict):
+        out["orientation_ranking"] = report["orientation_ranking"]
     if "baseline_warnings" in report:
         out["baseline_warnings"] = list(report["baseline_warnings"] or [])
     for meta_key in ("request_id", "replayed"):
@@ -276,10 +303,50 @@ def _format_profile_diff(diff: dict) -> str:
     )
 
 
+def _render_orientation_ranking_toon(lines: list[str], ranking: dict) -> None:
+    entries = ranking.get("orientations")
+    if not isinstance(entries, list) or not entries:
+        return
+    is_mc = bool(ranking.get("is_multicolor"))
+    if is_mc:
+        lines.append(
+            f"orientation_ranking[{len(entries)}]{{orientation,score,bottom_mm2,overhang,z_mm,footprint,mc_slices}}:"
+        )
+    else:
+        lines.append(
+            f"orientation_ranking[{len(entries)}]{{orientation,score,bottom_mm2,overhang,z_mm,footprint}}:"
+        )
+    for e in entries:
+        cols = [
+            _cell(e.get("orientation")),
+            _cell(_fmt_num(e.get("score"), 4)),
+            _cell(_fmt_num(e.get("bottom_contact_area_mm2"), 1)),
+            _cell(_fmt_num(e.get("overhang_area_ratio"), 4)),
+            _cell(_fmt_num(e.get("z_height_mm"), 1)),
+            _cell(_fmt_num(e.get("footprint_ratio"), 4)),
+        ]
+        if is_mc:
+            cols.append(_cell(e.get("multicolor_slices")))
+        lines.append(f"  {','.join(cols)}")
+
+
 def _render_report_toon(lines: list[str], report: dict) -> None:
-    for key in ("status", "winner", "warning_policy"):
+    for key in ("status", "winner", "objective", "warning_policy"):
         if key in report:
             lines.append(f"{key}: {_scalar(report[key])}")
+    active_constraints = []
+    if report.get("lock_z"):
+        active_constraints.append("lock_z=true")
+    if report.get("no_supports"):
+        active_constraints.append("no_supports=true")
+    if report.get("max_time") is not None:
+        active_constraints.append(f"max_time={_scalar(report['max_time'])}s")
+    if report.get("max_waste") is not None:
+        active_constraints.append(f"max_waste={_scalar(report['max_waste'])}g")
+    if active_constraints:
+        lines.append(f"constraints: {', '.join(active_constraints)}")
+    if report.get("allow_adhesion_risk"):
+        lines.append("allow_adhesion_risk: true")
     baseline_warnings = report.get("baseline_warnings")
     if isinstance(baseline_warnings, list) and baseline_warnings:
         lines.append(f"baseline_warnings: {'; '.join(str(w) for w in baseline_warnings)}")
@@ -301,9 +368,15 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         vs_w = alt.get("vs_winner")
         if isinstance(vs_w, dict):
             segments.append(f"vs_winner: time={_scalar(vs_w.get('time_percent'))}%, material={_scalar(vs_w.get('material_percent'))}%")
+        if alt.get("waste_saved_percent") is not None:
+            segments.append(f"waste_saved={_scalar(alt['waste_saved_percent'])}%")
         diff_str = _format_profile_diff(alt.get("profile_diff") or {})
         if diff_str:
             segments.append(f"diff: {diff_str}")
+        if alt.get("adhesion_risk") in ("medium", "high"):
+            segments.append(f"adhesion: {alt['adhesion_risk']}")
+        if alt.get("note"):
+            segments.append(f"note: {alt['note']}")
         segments.append(f"export: slicerx export-candidate <run_dir> {alt_name}")
         lines.append("review_alternative: " + " | ".join(segments))
     artifacts = report.get("artifacts")
@@ -336,6 +409,7 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
             warnings = c.get("warnings") if "warnings" in c else (m.get("warnings") if isinstance(m, dict) else [])
             inherited = c.get("inherited_warnings") or []
             added = c.get("warnings_added") or []
+            violations = c.get("constraint_violations") or []
             if c.get("error"):
                 status = str(c["error"])
             elif added or inherited:
@@ -349,6 +423,15 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
                 status = "warn: " + "; ".join(str(w) for w in warnings)
             else:
                 status = "ok"
+            if violations:
+                v_text = "violation: " + "; ".join(str(v) for v in violations)
+                status = v_text if status == "ok" else f"{status}; {v_text}"
+            if c.get("adhesion_blocked"):
+                a_text = f"adhesion_blocked: {c.get('adhesion_risk') or 'high'}"
+                status = a_text if status == "ok" else f"{status}; {a_text}"
+            elif c.get("adhesion_risk") in ("medium", "high"):
+                a_text = f"adhesion: {c['adhesion_risk']}"
+                status = a_text if status == "ok" else f"{status}; {a_text}"
             row = ",".join([
                 _cell(name),
                 _cell(group),
@@ -362,13 +445,20 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
             ])
             lines.append(f"  {row}")
 
+    if isinstance(report.get("orientation_ranking"), dict):
+        _render_orientation_ranking_toon(lines, report["orientation_ranking"])
+
     unverified = report.get("unverified")
     if isinstance(unverified, list) and unverified:
         lines.append("unverified:")
         for item in unverified:
             lines.append(f"  - {item}")
 
-    handled = {"status", "winner", "warning_policy", "baseline_warnings", "saved", "pareto", "review_alternative", "artifacts", "candidates", "unverified", "error"}
+    handled = {
+        "status", "winner", "objective", "warning_policy", "baseline_warnings", "saved", "pareto",
+        "review_alternative", "artifacts", "candidates", "unverified", "error",
+        "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "orientation_ranking",
+    }
     for key, value in report.items():
         if key not in handled:
             _render_block(lines, key, value)
@@ -445,6 +535,8 @@ def render_output(data: dict, fmt: str = "toon", full: bool = False) -> str:
                         lines.append(f"  {row}")
                     else:
                         lines.append(f"  {_cell(chk)}")
+            elif key == "orientation_ranking" and isinstance(value, dict):
+                _render_orientation_ranking_toon(lines, value)
             else:
                 _render_block(lines, key, value)
 

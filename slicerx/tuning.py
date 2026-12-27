@@ -11,8 +11,41 @@ ALLOWED_OVERRIDES={
     "support_type":{"normal(auto)","tree(auto)"},
     "sparse_infill_pattern":{"gyroid","rectilinear"},
     "flush_into_infill":{"1"},
+    "flush_into_support":{"1"},
+    "flush_multiplier":{"0.8"},
     "layer_height":{"0.24"},
+    "brim_type":{"outer_only"},
+    "brim_width":{"5"},
 }
+_AMS_NOTES={
+    "ams-flush-support":"Flushes color transitions into support structures; inspect support removal in OrcaSlicer before printing.",
+    "ams-flush-infill":"Flushes color transitions into sparse infill; may slightly show through thin/light outer walls — inspect in OrcaSlicer before printing.",
+    "ams-flush-multiplier":"Reduces flush multiplier to 0.8x to cut purge waste; inspect dark-to-light color transitions in OrcaSlicer before printing.",
+}
+
+
+def ams_variant_note(name: str) -> str | None:
+    return _AMS_NOTES.get(name)
+
+
+def _flag_is_on(value) -> bool:
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true")
+
+
+def _parse_flush_multiplier(value) -> float | None:
+    if isinstance(value, list):
+        if len(value) != 1:
+            return None
+        value = value[0]
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (ValueError, TypeError):
+        return None
+    return num if math.isfinite(num) else None
 @dataclass(frozen=True)
 class Variant:
     name:str
@@ -23,16 +56,17 @@ class Variant:
     item_index:int|None=None
     orientation:str="original"
 
-def plan_variants(base,search,budget):
+def plan_variants(base,search,budget,*,lock_z:bool=False,objective:str="balanced"):
     if search not in SEARCH_MODES:raise ValueError("Invalid search mode")
     if not isinstance(budget,int) or isinstance(budget,bool) or not 0<=budget<=32:raise ValueError("Invalid search budget")
     p=base.profile
     layout=[Variant("layout-rotate","layout",arrange="rotate")]
     if base.object_count>1:
         layout += [Variant("layout-sequential","layout",overrides={"print_sequence":"by object"},review_required=True)]
-        for idx in range(min(2,base.object_count)):
-            for o in ("x90","y90"):
-                layout.append(Variant(f"item{idx+1}-{o}","layout",item_index=idx,orientation=o))
+        if not lock_z:
+            for idx in range(min(2,base.object_count)):
+                for o in ("x90","y90"):
+                    layout.append(Variant(f"item{idx+1}-{o}","layout",item_index=idx,orientation=o))
     support=[]
     for support_type,suffix in (("tree(auto)","tree"),("normal(auto)","normal")):
         opts={"enable_support":"1","support_type":support_type}
@@ -42,23 +76,42 @@ def plan_variants(base,search,budget):
     for value in ("gyroid","rectilinear"):
         if p.get("sparse_infill_pattern")!=value:
             settings.append(Variant("infill-"+value,"settings",overrides={"sparse_infill_pattern":value},review_required=True))
-    if len(base.filament_ids)>1 and p.get("flush_into_infill")!="1":
-        settings.insert(0,Variant("flush-infill","settings",overrides={"flush_into_infill":"1"},review_required=True))
     if p.get("layer_height") in ("0.2","0.20",0.2) and p.get("nozzle_diameter") in (["0.4"],["0.40"],[0.4]):
         settings.insert(0,Variant("layer-024","settings",overrides={"layer_height":"0.24"},review_required=True))
-    groups={"layout":layout,"supports":support,"settings":settings}
+    ams=[]
+    if base.changes>0 or base.waste_grams>0.1:
+        if base.support_grams>0.5 and not _flag_is_on(p.get("flush_into_support")):
+            ams.append(Variant("ams-flush-support","ams",overrides={"flush_into_support":"1"},review_required=True))
+        if not _flag_is_on(p.get("flush_into_infill")):
+            ams.append(Variant("ams-flush-infill","ams",overrides={"flush_into_infill":"1"},review_required=True))
+        fm=_parse_flush_multiplier(p.get("flush_multiplier"))
+        if fm is not None and fm>=0.95:
+            ams.append(Variant("ams-flush-multiplier","ams",overrides={"flush_multiplier":"0.8"},review_required=True))
+    norm_obj="low-waste" if objective in ("low-waste","waste") else objective
+    prioritize_ams=bool(ams) and ((base.changes>0 and norm_obj=="low-waste") or base.waste_grams>10.0)
     if search=="orientation":return []
-    if search!="full":return groups[search][:budget]
-    # Interleave to ensure no single family consumes the whole budget.
+    if search=="layout":return layout[:budget]
+    if search=="supports":return support[:budget]
+    if search=="settings":return (ams+settings if prioritize_ams else settings+ams)[:budget]
     result=[]
-    for i in range(max(map(len,groups.values()),default=0)):
-        for group in (layout,support,settings):
+    if prioritize_ams:
+        if layout:
+            result.append(layout[0])
+        result.extend(ams)
+        rem_layout=layout[1:]
+        for i in range(max(len(rem_layout),len(support),len(settings))):
+            for group in (rem_layout,support,settings):
+                if i<len(group):result.append(group[i])
+        return result[:budget]
+    # Interleave to ensure no single family consumes the whole budget.
+    for i in range(max(len(layout),len(support),len(settings),len(ams))):
+        for group in (layout,support,settings,ams):
             if i<len(group):result.append(group[i])
     return result[:budget]
 
 def _equal(a,b,key=None):
     if a==b:return True
-    if key in {'nozzle_temperature','outer_wall_speed','inner_wall_speed','travel_speed'}:
+    if key in {'nozzle_temperature','outer_wall_speed','inner_wall_speed','travel_speed','flush_multiplier'}:
         # Orca expands scalar/uniform settings across installed flow variants.
         # Allow identical repetitions only; never equate a different value.
         aa=a if isinstance(a,list) else [a];bb=b if isinstance(b,list) else [b]
@@ -111,11 +164,55 @@ def validate_variant(base,actual,variant):
         if not same_item_dimensions(base.geometry,actual.geometry,orientations,allow_inplane_rotation=True):
             raise SliceError("Per-object rotation changed expected dimensions")
 
-def rank_candidates(candidates,objective,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
-    return select_winner(candidates,objective,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
+def adhesion_brim_variant(base) -> Variant | None:
+    """Return the automatic adhesion-brim rescue variant when applicable."""
+    fl = getattr(base, "first_layer", None)
+    if not isinstance(fl, dict) or fl.get("has_brim"):
+        return None
+    p = base.profile or {}
+    if str(p.get("brim_type")) == "outer_only" and _equal(p.get("brim_width"), "5"):
+        return None
+    return Variant(
+        "adhesion-brim",
+        "adhesion",
+        overrides={"brim_type": "outer_only", "brim_width": "5"},
+        review_required=True,
+    )
 
-def pareto(candidates,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
-    valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
+def rank_candidates(
+    candidates,
+    objective,
+    allow_warnings=False,
+    allow_tradeoffs=False,
+    *,
+    warning_policy=None,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+):
+    return select_winner(
+        candidates, objective, allow_warnings, allow_tradeoffs,
+        warning_policy=warning_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
+    )
+
+def pareto(
+    candidates,
+    allow_warnings=False,
+    allow_tradeoffs=False,
+    *,
+    warning_policy=None,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+):
+    valid = eligible_candidates(
+        candidates, allow_warnings, allow_tradeoffs,
+        warning_policy=warning_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
+    )
     return [c.orientation for c in valid if not any(
         o.metrics.seconds<=c.metrics.seconds and o.metrics.grams<=c.metrics.grams and
         (o.metrics.seconds<c.metrics.seconds or o.metrics.grams<c.metrics.grams) for o in valid if o is not c)]

@@ -88,13 +88,34 @@ class Jobs:
             raise ValueError("STL requires three JSON profiles; 3MF uses embedded settings")
         return source, profiles
 
-    def plan(self, input, orientations=None, objective="balanced", machine=None, process=None,
-             filament=None, timeout=180, allow_warnings=False, search="orientation", budget=18,
-             allow_tradeoffs=False, warning_policy: str | None = None):
+    def plan(
+        self,
+        input,
+        orientations=None,
+        objective="balanced",
+        machine=None,
+        process=None,
+        filament=None,
+        timeout=180,
+        allow_warnings=False,
+        search="orientation",
+        budget=18,
+        allow_tradeoffs=False,
+        warning_policy: str | None = None,
+        lock_z: bool = False,
+        no_supports: bool = False,
+        max_time: float | None = None,
+        max_waste: float | None = None,
+        allow_adhesion_risk: bool = False,
+    ):
         source, profiles = self._inputs(input, machine, process, filament)
-        return engine.build_plan(source, orientations=orientations, objective=objective, **profiles,
-                                 timeout=timeout, allow_warnings=allow_warnings, search=search,
-                                 budget=budget, allow_tradeoffs=allow_tradeoffs, warning_policy=warning_policy)
+        return engine.build_plan(
+            source, orientations=orientations, objective=objective, **profiles,
+            timeout=timeout, allow_warnings=allow_warnings, search=search,
+            budget=budget, allow_tradeoffs=allow_tradeoffs, warning_policy=warning_policy,
+            lock_z=lock_z, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
+        )
 
     def _input_files(self, source, profiles):
         files = {"input": source}
@@ -119,10 +140,28 @@ class Jobs:
             if actual.get(key) != digest:
                 raise ValueError(f"Queued {key} file changed after submission")
 
-    def submit(self, input, orientations=None, objective="balanced", machine=None, process=None,
-               filament=None, timeout=180, allow_warnings=False, search="orientation", budget=18,
-               allow_tradeoffs=False, request_id: str | None = None, workers: int = 1,
-               warning_policy: str | None = None):
+    def submit(
+        self,
+        input,
+        orientations=None,
+        objective="balanced",
+        machine=None,
+        process=None,
+        filament=None,
+        timeout=180,
+        allow_warnings=False,
+        search="orientation",
+        budget=18,
+        allow_tradeoffs=False,
+        request_id: str | None = None,
+        workers: int = 1,
+        warning_policy: str | None = None,
+        lock_z: bool = False,
+        no_supports: bool = False,
+        max_time: float | None = None,
+        max_waste: float | None = None,
+        allow_adhesion_risk: bool = False,
+    ):
         source, profiles = self._inputs(input, machine, process, filament)
         if orientations is not None and (not isinstance(orientations, list) or not 1 <= len(orientations) <= 6
                                          or any(o not in ORIENTATIONS for o in orientations)):
@@ -131,11 +170,31 @@ class Jobs:
             raise ValueError("Invalid optimization options")
         if search not in SEARCH_MODES or type(budget) is not int or not 1 <= budget <= 32 or type(allow_tradeoffs) is not bool:
             raise ValueError("Invalid search options")
+        if type(allow_adhesion_risk) is not bool:
+            raise ValueError("Invalid ranking flags")
         if type(workers) is not int or not 1 <= workers <= 4:
             raise ValueError("Invalid worker count")
         policy = engine.normalize_warning_policy(warning_policy, allow_warnings)
-        options = dict(orientations=None if orientations is None else list(orientations), objective=objective, **profiles, timeout=timeout,
-                       allow_warnings=(policy == "allow"), warning_policy=policy, search=search, budget=budget, allow_tradeoffs=allow_tradeoffs)
+        norm_obj = engine.normalize_objective(objective)
+        lock_z, no_supports, max_time, max_waste = engine.normalize_constraints(
+            lock_z, no_supports, max_time, max_waste
+        )
+        options = dict(
+            orientations=None if orientations is None else list(orientations),
+            objective=norm_obj,
+            **profiles,
+            timeout=timeout,
+            allow_warnings=(policy == "allow"),
+            warning_policy=policy,
+            search=search,
+            budget=budget,
+            allow_tradeoffs=allow_tradeoffs,
+            lock_z=lock_z,
+            no_supports=no_supports,
+            max_time=max_time,
+            max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
+        )
         expected_digests = self._snapshot_inputs(source, profiles)
         if request_id is not None:
             validate_request_id(request_id)

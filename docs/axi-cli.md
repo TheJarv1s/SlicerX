@@ -17,7 +17,7 @@ Agents can orient themselves in a single command before slicing:
 | Command | Behavior |
 | --- | --- |
 | `slicerx` / `slicerx home` | Compact AXI home card listing version, operations, and next step (`slicerx doctor`) |
-| `slicerx --version` | Prints `slicerx 0.3.0` and exits `0` |
+| `slicerx --version` | Prints `slicerx 0.4.0` and exits `0` |
 | `slicerx doctor [--workspace <dir>] [--orca <exe>]` | Checks Python, workspace writability, and OrcaSlicer capabilities (`--export-statistics`, version) |
 | `slicerx operations [--query <term>]` | Lists discoverable operations with mutation flags and summaries |
 | `slicerx schema <operation>` | Prints input JSON Schema, exit codes, and summary fields for an operation |
@@ -29,6 +29,10 @@ Agents can orient themselves in a single command before slicing:
 - **`--full`**: expands compact summaries to include full embedded profiles, geometry hashes, and complete `report.json` / `metrics` payloads.
 - **`--workers <1..4>`**: runs independent slicing candidates in parallel on `optimize` and `execute` while preserving deterministic plan order in the output report.
 - **`--warning-policy {no-new,strict,allow}`**: defaults to `no-new` (allows warnings inherited from the baseline while blocking any candidate with new warnings); `strict` blocks all warnings; `allow` (or compatibility alias `--allow-warnings`) allows all warnings for analytical comparison.
+- **`--objective {balanced,fast,cheap,low-waste}`** (aliases `time`, `material`, `waste`): `low-waste` prioritizes `waste_grams` (`flush + tower`) and `changes` on multicolor projects (falling back to `balanced` on monocolor models).
+- **Stage 1 pre-ranker & AMS color awareness**: single-pass 6-orientation pre-ranker detects multicolor `.3mf` projects from `paint_color` attributes and `Metadata/model_settings.config` extruders, recording `is_multicolor` and `multicolor_slices` (`mc_slices` in TOON).
+- **Print constraints & adhesion gating**: `--lock-z` (no X/Y tilts in Stage 1), `--no-supports` (`support_grams <= 0.01g`), `--max-time <sec>`, `--max-waste <g>`, and `--allow-adhesion-risk` (default `false`; blocks candidates with *new* `high` first-layer adhesion/tipping risk while auto-generating review-only `adhesion-brim` in Stage 2).
+- **AMS Stage 2 optimization**: adds review-required `ams-flush-support`, `ams-flush-infill`, and `ams-flush-multiplier` (`flush_multiplier=0.8`) candidates when applicable, prioritized immediately after `layout-rotate` for `low-waste` multicolor runs or `waste_grams > 10 g`.
 - **`review_alternative` & `export-candidate`**: when `allow_tradeoffs` is `false` and an eligible `review: yes` candidate strictly beats the current winner (or baseline), it is surfaced as `review_alternative` in `report.json`, compact JSON, TOON, `report.md`, MCP `slicerx_status`, and REST `GET /jobs/{id}`. Export it to a cache-free editable `.3mf` without re-slicing via `slicerx export-candidate <run_dir> <candidate> [--out <path.3mf>]`.
 
 ## Safety guarantees
@@ -103,7 +107,7 @@ uv run slicerx export-candidate ".\runs\run-01" "support-tree"
 
 ## Honest limitations
 
-- SlicerX v0.3.0 is **not officially certified** by AXI or `axi.md`; this document describes its compatibility design for community catalog submission.
+- SlicerX v0.4.0 is **not officially certified** by AXI or `axi.md`; this document describes its compatibility design for community catalog submission.
 - Live slicing currently targets **Windows** with an installed **OrcaSlicer 2.5.4+ / 2.5.5** build supporting `--export-statistics`.
 - Optimization is limited to **single-plate** native project 3MF files or STL files with three complete exported JSON presets.
 - Slicer estimates and archive checks cannot guarantee physical bed adhesion, structural strength, overhang finish, or support removal. Always review `best-project.3mf` in OrcaSlicer GUI before printing.

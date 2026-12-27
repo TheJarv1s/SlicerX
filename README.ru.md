@@ -3,7 +3,7 @@
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Version](https://img.shields.io/badge/Version-0.3.0-2e6e52)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.4.0-2e6e52)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/License-MIT-298C79)](LICENSE)
 
 [English](README.md) · **Русский**
@@ -76,12 +76,14 @@ uv run slicerx optimize part.stl --out comparison-02 --machine machine.json --pr
 
 ## AXI CLI
 
-В SlicerX 0.3.0 развит CLI для агентов (подготовлен для каталога `axi.md`, без заявлений об официальной сертификации). Полное описание контрактов, кодов выхода, HTTP-статусов и примера PowerShell — в [docs/axi-cli.md](docs/axi-cli.md).
+В SlicerX 0.4.0 развит CLI для агентов (подготовлен для каталога `axi.md`, без заявлений об официальной сертификации). Полное описание контрактов, кодов выхода, HTTP-статусов и примера PowerShell — в [docs/axi-cli.md](docs/axi-cli.md).
 
 - Обнаружение: `slicerx` / `slicerx home`, `slicerx --version`, `slicerx doctor`, `slicerx operations [--query <term>]`, `slicerx schema <operation>`.
+- Умный Stage 1 и ограничения: однопроходный пре-ранжировщик 6 ориентаций (`is_multicolor` + `multicolor_slices` по осям X/Y/Z для раскрашенных и многочастных AMS `.3mf`), цели `--objective {balanced,fast,cheap,low-waste}`, ограничения `--lock-z`, `--no-supports`, `--max-time <sec>`, `--max-waste <g>`.
+- Анализ адгезии 1-го слоя: потоковый парсер G-code классифицирует `adhesion_risk` (`low`/`medium`/`high`), блокирует *новый* `high`-риск без `--allow-adhesion-risk` и автоматически добавляет `adhesion-brim` (`review: yes`) при риске `medium`/`high`.
 - Двухфазное выполнение и квитанции: `slicerx plan ... --save-plan plan.json`, затем `slicerx execute --plan plan.json --out <new-dir> --confirm --request-id <id>` (атомарные `at-most-once`-квитанции, `--workers 1..4` для параллельной нарезки, `--warning-policy {no-new,strict,allow}`).
 - Проверка, экспорт и очередь: `slicerx inspect <file>`, `slicerx verify <target> [--source <input>]`, `slicerx diff <baseline> <candidate>`, `slicerx export-candidate <run_dir> <candidate> [--out <path.3mf>]`, `slicerx jobs list|status|receipt`.
-- Подсветка альтернатив: если `--allow-tradeoffs` выключен, а валидный `review: yes`-кандидат строго лучше победителя (или baseline), `report.json`, компактный JSON, TOON, `report.md`, MCP `slicerx_status` и REST `GET /jobs/{id}` показывают `review_alternative` с экономией и `profile_diff`; экспортировать его в редактируемый проект можно командой `slicerx export-candidate` без повторного запуска OrcaSlicer.
+- Альтернативы и AMS-оптимизация: Stage 2 добавляет `review: yes`-кандидаты `ams-flush-support`, `ams-flush-infill` и `ams-flush-multiplier` с приоритетом в бюджете для многоцветных `low-waste`-прогонов (или `waste_grams > 10 г`). Без `--allow-tradeoffs` лучший валидный кандидат подсвечивается в `review_alternative` (экономия, `waste_saved_percent`, `profile_diff`, примечание) и экспортируется командой `slicerx export-candidate` без повторного запуска OrcaSlicer.
 - Формат вывода: по умолчанию компактный **TOON**, для JSON передавайте `--format json`, для полного ответа — `--full`.
 
 ```powershell
@@ -128,7 +130,7 @@ SlicerX не подключается к принтеру, не отправля
 
 ## Проверка и лицензия
 
-104 автономных теста; CLI, MCP и REST дополнительно проверены реальными нарезками в OrcaSlicer под Windows. CI запускает автономные тесты, а не физическую печать.
+131 автономный тест; CLI, MCP и REST дополнительно проверены реальными нарезками в OrcaSlicer под Windows. CI запускает автономные тесты, а не физическую печать.
 
 ```powershell
 uv run --no-sync python -m unittest discover -s tests -v

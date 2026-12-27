@@ -15,7 +15,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 from xml.etree import ElementTree as ET
-from .geometry import inspect_geometry, GeometryError, rotate_project, same_dimensions
+from .adhesion import assess_adhesion_risk, evaluate_adhesion_block, inspect_first_layer
+from .geometry import inspect_geometry, GeometryError, rank_orientations, rotate_project, same_dimensions
 from .project import project_config, normalized_config, prepare_project, write_project, validate_offline_config
 
 ORIENTATIONS = {
@@ -24,10 +25,75 @@ ORIENTATIONS = {
 }
 MAX_METADATA = 24 * 1024 * 1024
 MAX_INPUT = 512 * 1024 * 1024
-OBJECTIVES = {"balanced", "time", "material", "waste"}
+CANONICAL_OBJECTIVES = ("balanced", "fast", "cheap", "low-waste")
+OBJECTIVE_ALIASES = {"time": "fast", "material": "cheap", "waste": "low-waste"}
+OBJECTIVES = set(CANONICAL_OBJECTIVES) | set(OBJECTIVE_ALIASES)
 WARNING_POLICIES = ("no-new", "strict", "allow")
 DEFAULT_WARNING_POLICY = "no-new"
 SCRIPT_KEYS = ("before_layer_change_gcode","layer_change_gcode","machine_start_gcode","machine_end_gcode","change_filament_gcode")
+
+
+def normalize_objective(objective: str) -> str:
+    if not isinstance(objective, str) or objective not in OBJECTIVES:
+        raise ValueError(f"Unknown objective: {objective}")
+    return OBJECTIVE_ALIASES.get(objective, objective)
+
+
+def normalize_constraints(
+    lock_z: bool = False,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+) -> tuple[bool, bool, float | None, float | None]:
+    if type(lock_z) is not bool or type(no_supports) is not bool:
+        raise ValueError("Invalid constraint flags")
+    norm_time = None
+    if max_time is not None:
+        if isinstance(max_time, bool):
+            raise ValueError("--max-time must be > 0")
+        try:
+            norm_time = float(max_time)
+        except (ValueError, TypeError):
+            raise ValueError("--max-time must be > 0") from None
+        if not math.isfinite(norm_time) or norm_time <= 0:
+            raise ValueError("--max-time must be > 0")
+    norm_waste = None
+    if max_waste is not None:
+        if isinstance(max_waste, bool):
+            raise ValueError("--max-waste must be >= 0")
+        try:
+            norm_waste = float(max_waste)
+        except (ValueError, TypeError):
+            raise ValueError("--max-waste must be >= 0") from None
+        if not math.isfinite(norm_waste) or norm_waste < 0:
+            raise ValueError("--max-waste must be >= 0")
+    return lock_z, no_supports, norm_time, norm_waste
+
+
+def evaluate_constraints(
+    metrics: Metrics | None,
+    *,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+) -> list[str]:
+    if metrics is None:
+        return []
+    violations: list[str] = []
+    if no_supports and metrics.support_grams > 0.01:
+        violations.append(f"no_supports: support_grams={metrics.support_grams:.3f}g > 0.01g")
+    if max_time is not None and metrics.seconds > max_time:
+        violations.append(f"max_time: seconds={metrics.seconds:.1f}s > {max_time:g}s")
+    if max_waste is not None and metrics.waste_grams > max_waste:
+        violations.append(f"max_waste: waste_grams={metrics.waste_grams:.3f}g > {max_waste:g}g")
+    return violations
+
+
+def _has_ams_waste(candidates) -> bool:
+    return any(
+        c.metrics is not None and not c.error and (c.metrics.waste_grams > 0 or c.metrics.changes > 0)
+        for c in candidates
+    )
 
 
 def normalize_warning_policy(warning_policy: str | None = None, allow_warnings: bool = False) -> str:
@@ -78,6 +144,7 @@ class Metrics:
     filament_ids: tuple[int, ...]
     profile: dict
     geometry: dict
+    first_layer: dict | None = None
     @property
     def waste_grams(self): return self.tower_grams + self.flush_grams
 
@@ -149,7 +216,7 @@ def read_metrics(path: Path) -> Metrics:
             components={name:sum(_number(f[name]["weight"],name) for f in filaments)
                         for name in ("model","support","prime_tower","flush")}
             cfg=json.loads(_read(z,"Metadata/project_settings.config"))
-            profile={k:cfg.get(k) for k in ("printer_model","printer_settings_id","print_settings_id","nozzle_diameter","curr_bed_type","filament_settings_id","filament_type","filament_colour","layer_height","initial_layer_print_height","wall_loops","top_shell_layers","bottom_shell_layers","top_shell_thickness","bottom_shell_thickness","sparse_infill_density","sparse_infill_pattern","enable_support","support_type","support_style","support_on_build_plate_only","support_threshold_angle","support_top_z_distance","support_bottom_z_distance","support_interface_top_layers","support_interface_bottom_layers","support_filament","support_interface_filament","enable_prime_tower","flush_into_infill","flush_into_support","flush_multiplier","print_sequence","fuzzy_skin","fuzzy_skin_thickness","fuzzy_skin_point_distance","seam_position","outer_wall_speed","inner_wall_speed","travel_speed","nozzle_temperature","textured_plate_temp","bed_temperature","scale","gcode_flavor","use_relative_e_distances")}
+            profile={k:cfg.get(k) for k in ("printer_model","printer_settings_id","print_settings_id","nozzle_diameter","curr_bed_type","filament_settings_id","filament_type","filament_colour","layer_height","initial_layer_print_height","wall_loops","top_shell_layers","bottom_shell_layers","top_shell_thickness","bottom_shell_thickness","sparse_infill_density","sparse_infill_pattern","enable_support","support_type","support_style","support_on_build_plate_only","support_threshold_angle","support_top_z_distance","support_bottom_z_distance","support_interface_top_layers","support_interface_bottom_layers","support_filament","support_interface_filament","enable_prime_tower","flush_into_infill","flush_into_support","flush_multiplier","print_sequence","fuzzy_skin","fuzzy_skin_thickness","fuzzy_skin_point_distance","seam_position","outer_wall_speed","inner_wall_speed","travel_speed","nozzle_temperature","textured_plate_temp","bed_temperature","scale","gcode_flavor","use_relative_e_distances","brim_type","brim_width")}
             profile.update({k+"_sha256":_script_digest(cfg.get(k)) for k in SCRIPT_KEYS})
             if not profile["printer_model"] or not profile["curr_bed_type"] or not profile["filament_type"]:
                 raise SliceError("Effective printer, bed or filament configuration missing")
@@ -162,13 +229,28 @@ def read_metrics(path: Path) -> Metrics:
                 entries=sorted((semantic(obj),sorted((part.get("subtype") or "",semantic(part)) for part in obj.findall("part"))) for obj in settings.findall("object"))
                 profile["object_settings_sha256"]=hashlib.sha256(json.dumps(entries,sort_keys=True).encode()).hexdigest()
             geometry=inspect_geometry(path)
-            return Metrics(seconds,grams,components["model"],components["support"],components["prime_tower"],components["flush"],int(changes),warnings,str(data["generator"]),len(objects),ids,profile,geometry)
+            z_height_mm = max((o["bounds_mm"][5] - o["bounds_mm"][2] for o in geometry["objects"]), default=None)
+            first_layer = inspect_first_layer(path, z_height_mm=z_height_mm)
+            return Metrics(seconds,grams,components["model"],components["support"],components["prime_tower"],components["flush"],int(changes),warnings,str(data["generator"]),len(objects),ids,profile,geometry,first_layer)
     except SliceError: raise
     except (OSError,ValueError,TypeError,KeyError,AttributeError,zipfile.BadZipFile,ET.ParseError,RuntimeError) as exc:
         raise SliceError(f"Invalid slice artifact: {exc}") from exc
 
-def eligible_candidates(candidates,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
+def eligible_candidates(
+    candidates,
+    allow_warnings=False,
+    allow_tradeoffs=False,
+    *,
+    warning_policy=None,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+):
+    if type(allow_adhesion_risk) is not bool:
+        raise ValueError("Invalid ranking flags")
     policy = normalize_warning_policy(warning_policy, allow_warnings)
+    _, no_supports, max_time, max_waste = normalize_constraints(False, no_supports, max_time, max_waste)
     base=next((c.metrics for c in candidates if c.orientation=="original" and c.metrics and not c.error),None)
     if base is None:return []
     base_warnings = _warning_set(base.warnings)
@@ -179,45 +261,116 @@ def eligible_candidates(candidates,allow_warnings=False,allow_tradeoffs=False,*,
         if policy == "no-new":
             return not (cand_warnings - base_warnings)
         return True
-    return [c for c in candidates if c.metrics and not c.error and allowed(c.metrics) and (allow_tradeoffs or not c.review_required)]
+    def passes_constraints(metrics):
+        return not evaluate_constraints(metrics, no_supports=no_supports, max_time=max_time, max_waste=max_waste)
+    def passes_adhesion(candidate):
+        blocked, _ = evaluate_adhesion_block(
+            candidate.orientation,
+            candidate.metrics.first_layer,
+            base.first_layer,
+            allow_adhesion_risk=allow_adhesion_risk,
+            allow_tradeoffs=allow_tradeoffs,
+        )
+        return not blocked
+    return [
+        c for c in candidates
+        if c.metrics and not c.error and allowed(c.metrics) and passes_constraints(c.metrics)
+        and (allow_tradeoffs or not c.review_required)
+        and passes_adhesion(c)
+    ]
 
-def _candidate_score(candidate, base_metrics, objective):
+def _candidate_score(candidate, base_metrics, objective, *, has_ams_waste: bool = True):
+    obj = normalize_objective(objective)
     m = candidate.metrics
-    if objective == "time":
+    if obj == "fast":
         return (m.seconds, m.grams, m.waste_grams, candidate.orientation != "original")
-    if objective == "material":
+    if obj == "cheap":
         return (m.grams, m.seconds, m.waste_grams, candidate.orientation != "original")
-    if objective == "waste":
-        return (m.waste_grams, m.grams, m.seconds, candidate.orientation != "original")
+    if obj == "low-waste":
+        if has_ams_waste:
+            return (m.waste_grams, m.changes, m.grams, m.seconds, candidate.orientation != "original")
+        return (m.seconds / base_metrics.seconds + m.grams / base_metrics.grams, m.waste_grams, candidate.orientation != "original")
     return (m.seconds / base_metrics.seconds + m.grams / base_metrics.grams, m.waste_grams, candidate.orientation != "original")
 
 
-def select_winner(candidates, objective="balanced", allow_warnings=False, allow_tradeoffs=False, *, warning_policy=None):
-    if objective not in OBJECTIVES: raise ValueError(f"Unknown objective: {objective}")
-    valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
+def select_winner(
+    candidates,
+    objective="balanced",
+    allow_warnings=False,
+    allow_tradeoffs=False,
+    *,
+    warning_policy=None,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+):
+    obj = normalize_objective(objective)
+    valid = eligible_candidates(
+        candidates, allow_warnings, allow_tradeoffs, warning_policy=warning_policy,
+        no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
+    )
     if not valid: return None
     base=next((c.metrics for c in candidates if c.orientation=="original" and c.metrics and not c.error),None)
     if base is None: return None  # do not promise improvement without a baseline
-    return min(valid, key=lambda c: _candidate_score(c, base, objective))
+    ams = _has_ams_waste(candidates)
+    return min(valid, key=lambda c: _candidate_score(c, base, obj, has_ams_waste=ams))
 
 
-def select_review_alternative(candidates, winner, objective="balanced", allow_warnings=False, allow_tradeoffs=False, *, warning_policy=None):
-    if objective not in OBJECTIVES:
-        raise ValueError(f"Unknown objective: {objective}")
+def select_review_alternative(
+    candidates,
+    winner,
+    objective="balanced",
+    allow_warnings=False,
+    allow_tradeoffs=False,
+    *,
+    warning_policy=None,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+):
+    obj = normalize_objective(objective)
     if allow_tradeoffs:
         return None
     original_cand = next((c for c in candidates if c.orientation == "original" and c.metrics and not c.error), None)
     if original_cand is None:
         return None
+    base_fl = original_cand.metrics.first_layer
+    def _is_blocked(c):
+        blocked, _ = evaluate_adhesion_block(
+            c.orientation, c.metrics.first_layer, base_fl,
+            allow_adhesion_risk=allow_adhesion_risk, allow_tradeoffs=False,
+        )
+        return blocked
     review_valid = [
-        c for c in eligible_candidates(candidates, allow_warnings, allow_tradeoffs=True, warning_policy=warning_policy)
-        if c.review_required
+        c for c in eligible_candidates(
+            candidates, allow_warnings, allow_tradeoffs=True, warning_policy=warning_policy,
+            no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
+        )
+        if c.review_required or _is_blocked(c)
     ]
     if not review_valid:
         return None
-    best_review = min(review_valid, key=lambda c: _candidate_score(c, original_cand.metrics, objective))
-    ref = winner if (winner is not None and winner.metrics and not winner.error) else original_cand
-    if _candidate_score(best_review, original_cand.metrics, objective) < _candidate_score(ref, original_cand.metrics, objective):
+    ams = _has_ams_waste(candidates)
+    best_review = min(
+        review_valid,
+        key=lambda c: (_is_blocked(c), _candidate_score(c, original_cand.metrics, obj, has_ams_waste=ams)),
+    )
+    if winner is not None and winner.metrics and not winner.error:
+        if _candidate_score(best_review, original_cand.metrics, obj, has_ams_waste=ams) < _candidate_score(winner, original_cand.metrics, obj, has_ams_waste=ams):
+            return best_review
+        return None
+    non_review_valid = eligible_candidates(
+        candidates, allow_warnings, allow_tradeoffs=False, warning_policy=warning_policy,
+        no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
+    )
+    if original_cand not in non_review_valid:
+        return best_review
+    if _candidate_score(best_review, original_cand.metrics, obj, has_ams_waste=ams) < _candidate_score(original_cand, original_cand.metrics, obj, has_ams_waste=ams):
         return best_review
     return None
 
@@ -325,6 +478,34 @@ def _save_report(directory, report):
     warning_policy = report.get("warning_policy", DEFAULT_WARNING_POLICY)
     rows=["# SlicerX offline comparison","","Estimates from actual OrcaSlicer slicing, not measured print results.",
           f"Objective: {report['objective']}; warning policy: {warning_policy}; selected: {report['winner'] or 'none'}"]
+    active_constraints = []
+    if report.get("lock_z"):
+        active_constraints.append("lock_z=true")
+    if report.get("no_supports"):
+        active_constraints.append("no_supports=true")
+    if report.get("max_time") is not None:
+        active_constraints.append(f"max_time={report['max_time']:g}s")
+    if report.get("max_waste") is not None:
+        active_constraints.append(f"max_waste={report['max_waste']:g}g")
+    if report.get("allow_adhesion_risk"):
+        active_constraints.append("allow_adhesion_risk=true")
+    if active_constraints:
+        rows.append("Constraints: " + "; ".join(active_constraints))
+    ranking = report.get("orientation_ranking")
+    if isinstance(ranking, dict) and isinstance(ranking.get("orientations"), list) and ranking["orientations"]:
+        is_mc = bool(ranking.get("is_multicolor"))
+        if is_mc:
+            ranked_summary = ", ".join(
+                f"{e['orientation']}({e['score']:.2f}, z={e['z_height_mm']:.1f}mm, ov={e['overhang_area_ratio']:.2f}, mc={e.get('multicolor_slices', 0)})"
+                for e in ranking["orientations"]
+            )
+            rows.append(f"Orientation pre-ranking ({ranking.get('elapsed_ms', 0)}ms, multicolor=true): {ranked_summary}")
+        else:
+            ranked_summary = ", ".join(
+                f"{e['orientation']}({e['score']:.2f}, z={e['z_height_mm']:.1f}mm, ov={e['overhang_area_ratio']:.2f})"
+                for e in ranking["orientations"]
+            )
+            rows.append(f"Orientation pre-ranking ({ranking.get('elapsed_ms', 0)}ms): {ranked_summary}")
     if report.get("baseline_warnings"):
         rows.append("Baseline warnings: " + "; ".join(report["baseline_warnings"]))
     alt = report.get("review_alternative")
@@ -334,18 +515,26 @@ def _save_report(directory, report):
         vs_w = alt.get("vs_winner")
         if isinstance(vs_w, dict):
             parts.append(f"vs winner: time={vs_w.get('time_percent', '-')}% / material={vs_w.get('material_percent', '-')}%")
+        if alt.get("waste_saved_percent") is not None:
+            parts.append(f"waste_saved={alt['waste_saved_percent']}%")
+        if alt.get("group") == "ams" and alt.get("flush_grams") is not None:
+            parts.append(f"flush={alt['flush_grams']:.3f}g")
         diff = alt.get("profile_diff") or {}
         if isinstance(diff, dict) and diff:
             diff_str = ", ".join(f"{k}: {v.get('before')} -> {v.get('after')}" for k, v in diff.items())
             parts.append(f"diff: {diff_str}")
+        if alt.get("adhesion_risk") in ("medium", "high"):
+            parts.append(f"adhesion warning: {alt['adhesion_risk']}")
+        if alt.get("note"):
+            parts.append(f"note: {alt['note']}")
         parts.append(f"export: slicerx export-candidate {directory} {alt.get('name')}")
         rows.append(f"Review alternative: {alt.get('name')} ({alt.get('group', 'review')}) — " + "; ".join(parts))
     rows += ["",
-             "| Orientation | Time (s) | Filament (g) | AMS flush (g) | Prime tower (g) | Supports (g) | Changes | Status |",
-             "|---|---:|---:|---:|---:|---:|---:|---|"]
+             "| Orientation | Time (s) | Filament (g) | AMS flush (g) | Prime tower (g) | Supports (g) | Changes | 1st layer | Status |",
+             "|---|---:|---:|---:|---:|---:|---:|---|---|"]
     for c in report["candidates"]:
         m=c["metrics"]
-        if not m: rows.append(f"| {c['orientation']} | — | — | — | — | — | — | {str(c['error']).replace('|','/')} |")
+        if not m: rows.append(f"| {c['orientation']} | — | — | — | — | — | — | — | {str(c['error']).replace('|','/')} |")
         else:
             if c["error"]:
                 status = c["error"]
@@ -359,14 +548,50 @@ def _save_report(directory, report):
                     status = "; ".join(parts)
                 else:
                     status = "; ".join(m["warnings"]) or "sliced"
+            if c.get("constraint_violations"):
+                status += "; VIOLATION: " + "; ".join(c["constraint_violations"])
+            if c.get("adhesion_blocked"):
+                status += "; ADHESION_BLOCKED: " + str(c.get("adhesion_risk") or "high")
+            elif c.get("adhesion_risk") in ("medium", "high"):
+                status += f"; adhesion: {c['adhesion_risk']}"
             if c.get("review_required"):status+="; REVIEW: "+str(c.get("overrides") or "settings/layout tradeoff")
-            rows.append(f"| {c['orientation']} | {m['seconds']:.1f} | {m['grams']:.3f} | {m['flush_grams']:.3f} | {m['tower_grams']:.3f} | {m['support_grams']:.3f} | {m['changes']} | {status.replace('|','/')} |")
+            fl = c.get("first_layer") or m.get("first_layer")
+            if isinstance(fl, dict):
+                fl_parts = [f"{fl.get('model_contact_area_mm2', 0):.1f}mm²"]
+                if fl.get("has_brim"):
+                    fl_parts.append(f"+brim {fl.get('brim_area_mm2', 0):.1f}mm²")
+                if fl.get("tipping_ratio") is not None:
+                    fl_parts.append(f"tip={fl['tipping_ratio']:.2f}")
+                if c.get("adhesion_risk"):
+                    fl_parts.append(str(c["adhesion_risk"]))
+                fl_text = ", ".join(fl_parts)
+            else:
+                fl_text = "—"
+            rows.append(f"| {c['orientation']} | {m['seconds']:.1f} | {m['grams']:.3f} | {m['flush_grams']:.3f} | {m['tower_grams']:.3f} | {m['support_grams']:.3f} | {m['changes']} | {fl_text.replace('|','/')} | {status.replace('|','/')} |")
     rows.append("\nInput unchanged. Orientation may change strength/surface quality; inspect the result in Orca before printing. Warnings are never silently discarded. Settings marked REVIEW need explicit approval to rank. Pareto options: "+", ".join(report.get("pareto",[]))+".")
     (directory/"report.md").write_text("\n".join(rows)+"\n",encoding="utf-8")
 
-def _build_plan_internal(source, orientations=None, objective="balanced", machine=None, process=None, filament=None,
-                         timeout=180, allow_warnings=False, search="orientation", budget=18, allow_tradeoffs=False,
-                         warning_policy=None) -> tuple[dict, str]:
+def _build_plan_internal(
+    source,
+    orientations=None,
+    objective="balanced",
+    machine=None,
+    process=None,
+    filament=None,
+    timeout=180,
+    allow_warnings=False,
+    search="orientation",
+    budget=18,
+    allow_tradeoffs=False,
+    warning_policy=None,
+    lock_z: bool = False,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+    *,
+    _include_ranking: bool = True,
+) -> tuple[dict, dict[str, str]]:
     from .tuning import SEARCH_MODES
     source = Path(source).resolve()
     _validate_input(source)
@@ -374,20 +599,32 @@ def _build_plan_internal(source, orientations=None, objective="balanced", machin
         raise ValueError("Invalid search mode")
     if type(budget) is not int or not 1 <= budget <= 32:
         raise ValueError("Invalid search budget")
-    if not isinstance(objective, str) or objective not in OBJECTIVES:
-        raise ValueError("Invalid objective")
+    raw_objective = objective
+    norm_objective = normalize_objective(objective)
     if type(timeout) is not int or not 1 <= timeout <= 1800:
         raise ValueError("Timeout must be 1..1800 seconds")
-    if type(allow_warnings) is not bool or type(allow_tradeoffs) is not bool:
+    if type(allow_warnings) is not bool or type(allow_tradeoffs) is not bool or type(allow_adhesion_risk) is not bool:
         raise ValueError("Invalid ranking flags")
+    lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
     policy = normalize_warning_policy(warning_policy, allow_warnings)
     effective_allow = policy == "allow"
     if orientations is not None and (not isinstance(orientations, (list, tuple))
                                     or any(not isinstance(o, str) or o not in ORIENTATIONS for o in orientations)):
         raise ValueError("Invalid orientations")
-    order = list(dict.fromkeys(["original", *(orientations or ORIENTATIONS)]))
     limit = budget if search == "orientation" else max(1, min(6, budget // 2))
-    order = order[:limit]
+    orientation_ranking = None
+    if lock_z:
+        order = ["original"]
+    elif orientations is None:
+        if _include_ranking:
+            orientation_ranking = rank_orientations(source, objective=norm_objective)
+            order = list(orientation_ranking["recommended_order"])[:limit]
+        else:
+            order = list(ORIENTATIONS)[:limit]
+    else:
+        if _include_ranking:
+            orientation_ranking = rank_orientations(source, objective=norm_objective)
+        order = list(dict.fromkeys(["original", *orientations]))[:limit]
     profiles = {}
     if source.suffix.lower()==".stl":
         _profile_args(machine,process,filament)
@@ -399,22 +636,56 @@ def _build_plan_internal(source, orientations=None, objective="balanced", machin
             validate_offline_config(json.loads(data.decode("utf-8-sig")))
             profiles[label] = hashlib.sha256(data).hexdigest()
     elif any((machine,process,filament)): raise ValueError("Do not override embedded project profiles")
-    legacy_params = {"stage1_orientations": order, "search": search, "budget": budget, "objective": objective,
-                     "timeout": timeout, "allow_warnings": effective_allow, "allow_tradeoffs": allow_tradeoffs}
-    params = {**legacy_params, "warning_policy": policy}
-    legacy_digest = hashlib.sha256(json.dumps({**legacy_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest()
-    digest = hashlib.sha256(json.dumps({**params, "profiles": profiles}, sort_keys=True).encode()).hexdigest()
-    plan = {**params, "input": str(source), "input_sha256": _hash(source), "params_sha256": digest,
-            "max_slices": len(order) if search == "orientation" else budget}
-    return plan, legacy_digest
+    v02_params = {"stage1_orientations": order, "search": search, "budget": budget, "objective": raw_objective,
+                  "timeout": timeout, "allow_warnings": effective_allow, "allow_tradeoffs": allow_tradeoffs}
+    v03_params = {**v02_params, "warning_policy": policy}
+    v04_w1_params = {
+        "stage1_orientations": order, "search": search, "budget": budget, "objective": norm_objective,
+        "timeout": timeout, "allow_warnings": effective_allow, "allow_tradeoffs": allow_tradeoffs,
+        "warning_policy": policy, "lock_z": lock_z, "no_supports": no_supports,
+        "max_time": max_time, "max_waste": max_waste,
+    }
+    v04_params = {**v04_w1_params, "allow_adhesion_risk": allow_adhesion_risk}
+    digests = {
+        "v02": hashlib.sha256(json.dumps({**v02_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v03": hashlib.sha256(json.dumps({**v03_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v04_w1": hashlib.sha256(json.dumps({**v04_w1_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v04": hashlib.sha256(json.dumps({**v04_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+    }
+    plan = {
+        **v04_params,
+        "input": str(source),
+        "input_sha256": _hash(source),
+        "params_sha256": digests["v04"],
+        "max_slices": len(order) if search == "orientation" else budget,
+        "orientation_ranking": orientation_ranking,
+    }
+    return plan, digests
 
 
-def build_plan(source, orientations=None, objective="balanced", machine=None, process=None, filament=None,
-               timeout=180, allow_warnings=False, search="orientation", budget=18, allow_tradeoffs=False,
-               warning_policy=None) -> dict:
+def build_plan(
+    source,
+    orientations=None,
+    objective="balanced",
+    machine=None,
+    process=None,
+    filament=None,
+    timeout=180,
+    allow_warnings=False,
+    search="orientation",
+    budget=18,
+    allow_tradeoffs=False,
+    warning_policy=None,
+    lock_z: bool = False,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+) -> dict:
     plan, _ = _build_plan_internal(
         source, orientations, objective, machine, process, filament,
         timeout, allow_warnings, search, budget, allow_tradeoffs, warning_policy,
+        lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
     )
     return plan
 
@@ -426,26 +697,59 @@ def _evaluate_ordered(evaluate, items, workers):
         return list(pool.map(evaluate, items))
 
 
-def optimize(source,output,exe,orientations=None,objective="balanced",machine=None,process=None,filament=None,
-             timeout=180,allow_warnings=False,runner:Callable=run_slicer,search="orientation",budget=18,allow_tradeoffs=False,workers: int=1,
-             warning_policy: str | None=None,*,_expected_plan=None,_legacy_v02_plan: bool=False):
+def optimize(
+    source,
+    output,
+    exe,
+    orientations=None,
+    objective="balanced",
+    machine=None,
+    process=None,
+    filament=None,
+    timeout=180,
+    allow_warnings=False,
+    runner: Callable = run_slicer,
+    search="orientation",
+    budget=18,
+    allow_tradeoffs=False,
+    workers: int = 1,
+    warning_policy: str | None = None,
+    lock_z: bool = False,
+    no_supports: bool = False,
+    max_time: float | None = None,
+    max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
+    *,
+    _expected_plan=None,
+    _legacy_v02_plan: bool = False,
+    _plan_compat: str | None = None,
+    _orientation_ranking: dict | None = None,
+):
     source,output,exe=map(lambda x:Path(x).resolve(),(source,output,exe))
-    from .tuning import plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
+    from .tuning import adhesion_brim_variant, ams_variant_note, plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
     if type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("Workers must be an integer from 1 to 4")
+    if type(allow_adhesion_risk) is not bool:
+        raise ValueError("Invalid ranking flags")
+    norm_objective = normalize_objective(objective)
+    lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
     policy = normalize_warning_policy(warning_policy, allow_warnings)
     effective_allow = policy == "allow"
-    def checked_plan():
-        plan, legacy_digest = _build_plan_internal(
+    compat = _plan_compat or ("v02" if _legacy_v02_plan else "v04")
+    def checked_plan(include_ranking: bool = True):
+        plan, digests = _build_plan_internal(
             source, orientations, objective, machine, process, filament, timeout,
             allow_warnings, search, budget, allow_tradeoffs, warning_policy,
+            lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
+            _include_ranking=include_ranking,
         )
-        expected_digest = legacy_digest if _legacy_v02_plan else plan["params_sha256"]
+        expected_digest = digests[compat]
         if _expected_plan is not None and (plan["input_sha256"], expected_digest) != _expected_plan:
             raise SliceError("Input or optimization parameters differ from the submitted plan")
         return plan
 
-    plan = checked_plan()
+    plan = checked_plan(include_ranking=(_orientation_ranking is None))
+    orientation_ranking = _orientation_ranking if _orientation_ranking is not None else plan.get("orientation_ranking")
     order = plan["stage1_orientations"]
     before = plan["input_sha256"]
     output.mkdir(parents=True, exist_ok=False)
@@ -497,44 +801,85 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
     if search!="orientation" and len(candidates)<budget:
         # Explore from the best measured orientation, even if it carries a
         # baseline warning (warning policy still controls the final recommendation).
-        anchor=rank_candidates(candidates,objective,False,True,warning_policy="allow" if policy=="allow" else "no-new")
+        anchor_policy = "allow" if policy == "allow" else "no-new"
+        best_stage1 = rank_candidates(
+            candidates, norm_objective, False, True,
+            warning_policy=anchor_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+            allow_adhesion_risk=True,
+        )
+        if best_stage1 is None:
+            best_stage1 = rank_candidates(
+                candidates, norm_objective, False, True,
+                warning_policy=anchor_policy, allow_adhesion_risk=True,
+            )
+        anchor = rank_candidates(
+            candidates, norm_objective, False, True,
+            warning_policy=anchor_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
+        )
+        if anchor is None:
+            anchor = best_stage1
         if anchor and anchor.metrics:
             from .tuning import Variant
-            def evaluate(v):
+            def evaluate(v, target_anchor=anchor):
                 work=output/v.name;work.mkdir();(work/"data").mkdir();begin=time.monotonic();metrics=None;err=None
                 target=work/"sliced.3mf"
                 try:
-                    candidate_source=Path(anchor.path)
+                    candidate_source=Path(target_anchor.path)
                     if v.item_index is not None:
                         candidate_source=work/"rotated-input.3mf"
-                        item_bounds=[obj["bounds_mm"] for obj in anchor.metrics.geometry["objects"]]
-                        rotate_project(Path(anchor.path),candidate_source,v.orientation,v.item_index,item_bounds=item_bounds)
+                        item_bounds=[obj["bounds_mm"] for obj in target_anchor.metrics.geometry["objects"]]
+                        rotate_project(Path(target_anchor.path),candidate_source,v.orientation,v.item_index,item_bounds=item_bounds)
                     args=build_command(exe,candidate_source,work,"original",None,None,None,arrange=v.arrange,overrides=v.overrides,timeout=timeout)
-                    metrics=_slice_candidate(args,work,timeout,runner,exe);validate_variant(anchor.metrics,metrics,v)
+                    metrics=_slice_candidate(args,work,timeout,runner,exe);validate_variant(target_anchor.metrics,metrics,v)
                 except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc:err=str(exc)
-                return Candidate(v.name,str(target),metrics,err,round(time.monotonic()-begin,3),v.group,v.review_required,v.overrides,anchor.orientation)
+                return Candidate(v.name,str(target),metrics,err,round(time.monotonic()-begin,3),v.group,v.review_required,v.overrides,target_anchor.orientation)
+
+            def _needs_brim(cand):
+                if not cand or not cand.metrics or not isinstance(cand.metrics.first_layer, dict):
+                    return False
+                if cand.metrics.first_layer.get("has_brim"):
+                    return False
+                b_fl = base.first_layer if (base and cand.orientation != "original") else None
+                return assess_adhesion_risk(cand.metrics.first_layer, b_fl)["adhesion_risk"] in ("high", "medium")
+
+            brim_pair = None
+            for cand_check in (best_stage1, anchor):
+                if _needs_brim(cand_check):
+                    brim_v = adhesion_brim_variant(cand_check.metrics)
+                    if brim_v is not None:
+                        brim_pair = (brim_v, cand_check)
+                        break
+
             remaining=budget-len(candidates)
-            reserve=1 if search=="full" and remaining>=4 else 0
-            planned=plan_variants(anchor.metrics,search,remaining)
-            candidates.extend(_evaluate_ordered(evaluate, planned[:remaining-reserve], workers))
+            brim_slots = 1 if (brim_pair is not None and remaining >= 1) else 0
+            reserve=1 if search=="full" and (remaining - brim_slots)>=4 else 0
+            planned=plan_variants(anchor.metrics,search,max(0, remaining - brim_slots),lock_z=lock_z,objective=norm_objective)
+            stage2_tasks = []
+            if brim_pair is not None and brim_slots:
+                stage2_tasks.append(brim_pair)
+            for v in planned[:max(0, remaining - brim_slots - reserve)]:
+                stage2_tasks.append((v, anchor))
+            candidates.extend(_evaluate_ordered(lambda pair: evaluate(pair[0], pair[1]), stage2_tasks, workers))
             if reserve and len(candidates)<budget:
-                def score(c):
-                    m=c.metrics
-                    if objective=="time":return (m.seconds,m.grams)
-                    if objective=="material":return (m.grams,m.seconds)
-                    if objective=="waste":return (m.waste_grams,m.grams,m.seconds)
-                    return (m.seconds/anchor.metrics.seconds+m.grams/anchor.metrics.grams,)
+                ams = _has_ams_waste(candidates)
                 supports=[c for c in candidates if c.group=="support" and c.metrics and not c.error]
                 settings=[c for c in candidates if c.group=="settings" and c.metrics and not c.error]
                 if supports and settings:
-                    a=min(supports,key=score);b=min(settings,key=score)
-                    candidates.append(evaluate(Variant("combined-support-settings","combined",overrides={**a.overrides,**b.overrides},review_required=True)))
-                elif len(planned)>remaining-reserve:candidates.append(evaluate(planned[remaining-reserve]))
+                    a=min(supports,key=lambda c: _candidate_score(c, anchor.metrics, norm_objective, has_ams_waste=ams))
+                    b=min(settings,key=lambda c: _candidate_score(c, anchor.metrics, norm_objective, has_ams_waste=ams))
+                    candidates.append(evaluate(Variant("combined-support-settings","combined",overrides={**a.overrides,**b.overrides},review_required=True), anchor))
+                elif len(planned)>max(0, remaining - brim_slots - reserve):
+                    candidates.append(evaluate(planned[max(0, remaining - brim_slots - reserve)], anchor))
     if _expected_plan is not None:
-        checked_plan()
+        checked_plan(include_ranking=False)
     elif _hash(source)!=before:
         raise SliceError("Input was modified during comparison; refusing to publish a winner")
-    winner=select_winner(candidates,objective,effective_allow,allow_tradeoffs,warning_policy=policy)
+    winner=select_winner(
+        candidates, norm_objective, effective_allow, allow_tradeoffs,
+        warning_policy=policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
+    )
     if winner:
         shutil.copyfile(winner.path,output/"best.3mf")
         # A separate editable project avoids the standalone G-code viewer and
@@ -542,7 +887,12 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
         write_project(Path(winner.path),output/"best-project.3mf",project_config(Path(winner.path)),strip_slice=True)
     baseline_profile = base.profile if base else {}
     baseline_warnings = sorted(_warning_set(base.warnings)) if base else []
-    best_review = select_review_alternative(candidates, winner, objective, effective_allow, allow_tradeoffs, warning_policy=policy)
+    base_first_layer = base.first_layer if base else None
+    best_review = select_review_alternative(
+        candidates, winner, norm_objective, effective_allow, allow_tradeoffs,
+        warning_policy=policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
+    )
     review_alternative = None
     if best_review and base:
         bm = best_review.metrics
@@ -553,6 +903,7 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
             "seconds": bm.seconds,
             "grams": bm.grams,
             "support_grams": bm.support_grams,
+            "flush_grams": bm.flush_grams,
             "waste_grams": bm.waste_grams,
             "changes": bm.changes,
             "sliced_3mf": str(Path(best_review.path)),
@@ -561,6 +912,21 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
                 "material_percent": round(100 * (base.grams - bm.grams) / base.grams, 2),
             },
         }
+        if base.waste_grams > 0:
+            review_alternative["waste_saved_percent"] = round(100 * (base.waste_grams - bm.waste_grams) / base.waste_grams, 2)
+        if best_review.group == "ams":
+            note = ams_variant_note(best_review.orientation)
+            if note:
+                review_alternative["note"] = note
+        if bm.first_layer is not None:
+            r_blocked, r_assess = evaluate_adhesion_block(
+                best_review.orientation, bm.first_layer, base_first_layer,
+                allow_adhesion_risk=allow_adhesion_risk, allow_tradeoffs=allow_tradeoffs,
+            )
+            if r_blocked or r_assess["adhesion_risk"] in ("medium", "high"):
+                review_alternative["adhesion_risk"] = r_assess["adhesion_risk"]
+                review_alternative["adhesion_reasons"] = r_assess["adhesion_reasons"]
+                review_alternative["adhesion_blocked"] = r_blocked
         if winner and winner.metrics:
             wm = winner.metrics
             review_alternative["vs_winner"] = {
@@ -570,17 +936,44 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
     report_candidates = []
     for c in candidates:
         inherited, added = classify_warnings(base.warnings, c.metrics.warnings) if c.metrics and base else ([], [])
+        violations = (
+            evaluate_constraints(c.metrics, no_supports=no_supports, max_time=max_time, max_waste=max_waste)
+            if c.metrics and not c.error else []
+        )
+        if c.metrics and not c.error and c.metrics.first_layer is not None:
+            adhesion_blocked, adhesion_assess = evaluate_adhesion_block(
+                c.orientation, c.metrics.first_layer, base_first_layer,
+                allow_adhesion_risk=allow_adhesion_risk, allow_tradeoffs=allow_tradeoffs,
+            )
+            adhesion_risk = adhesion_assess["adhesion_risk"]
+            adhesion_reasons = adhesion_assess["adhesion_reasons"]
+        else:
+            adhesion_blocked = False
+            adhesion_risk = None
+            adhesion_reasons = []
         report_candidates.append({
             **asdict(c),
             "profile_diff": _profile_diff(baseline_profile, c.metrics.profile) if c.metrics and base else {},
             "geometry_verified": c.metrics is not None and not c.error,
             "inherited_warnings": inherited,
             "warnings_added": added,
+            "constraint_violations": violations,
+            "first_layer": c.metrics.first_layer if c.metrics else None,
+            "adhesion_risk": adhesion_risk,
+            "adhesion_reasons": adhesion_reasons,
+            "adhesion_blocked": adhesion_blocked,
         })
     report={"schema":3,"baseline_profile":baseline_profile,"baseline_warnings":baseline_warnings,
-            "unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),"objective":objective,
+            "unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),
+            "objective":norm_objective,"lock_z":lock_z,"no_supports":no_supports,"max_time":max_time,"max_waste":max_waste,
+            "allow_adhesion_risk":allow_adhesion_risk,
+            "orientation_ranking":orientation_ranking,
             "warning_policy":policy,"allow_warnings":effective_allow,"allow_tradeoffs":allow_tradeoffs,"search":search,"budget":budget,
-            "pareto":pareto(candidates,effective_allow,allow_tradeoffs,warning_policy=policy),"winner":winner.orientation if winner else None,
+            "pareto":pareto(
+                candidates, effective_allow, allow_tradeoffs,
+                warning_policy=policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+                allow_adhesion_risk=allow_adhesion_risk,
+            ),"winner":winner.orientation if winner else None,
             "review_alternative":review_alternative,
             "best_3mf":str(output/"best.3mf") if winner else None,
             "best_project_3mf":str(output/"best-project.3mf") if winner else None,

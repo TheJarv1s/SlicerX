@@ -23,6 +23,7 @@ _PROCESS_LOCK_KEYS = frozenset({
     'enable_prime_tower', 'flush_into_infill', 'flush_into_support', 'flush_multiplier',
     'print_sequence', 'fuzzy_skin', 'fuzzy_skin_thickness', 'fuzzy_skin_point_distance',
     'seam_position', 'outer_wall_speed', 'inner_wall_speed', 'travel_speed',
+    'brim_type', 'brim_width',
 })
 _FILAMENT_LOCK_KEYS = frozenset({
     'filament_colour', 'filament_type', 'nozzle_temperature', 'textured_plate_temp', 'bed_temperature',
