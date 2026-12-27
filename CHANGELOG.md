@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0] - 2026-12-27
+
+- **Wave 1 (geometry & grounding)**: fix grounding of rotated 3MF objects and verify in-plane Z-rotations produced by `--arrange` / `--allow-rotations` without weakening rigid-shape or mesh-signature checks.
+- **Wave 2 (warning policy)**: add `--warning-policy {no-new,strict,allow}` with default `no-new` (baseline-inherited warnings are allowed while new warnings block ranking), keeping `--allow-warnings` as a compatibility alias for `allow`; record `baseline_warnings`, `inherited_warnings`, and `warnings_added` in reports and formatters.
+- **Wave 3 (`review_alternative` & `export-candidate`)**:
+  - Highlight the best eligible `review: yes` candidate in `report.json` (`review_alternative`), compact JSON, TOON (single concise line with savings, `profile_diff`, and export hint), `report.md`, MCP `slicerx_status`, and REST `GET /jobs/{id}` when `allow_tradeoffs=false` and it strictly outperforms the current reference (`winner` or `original` baseline).
+  - Add `slicerx export-candidate <run_dir> <candidate> [--out <path.3mf>] [--format toon|json]` to build a cache-free editable `*-project.3mf` from an already-sliced, geometry-verified candidate without re-running OrcaSlicer.
+
 ## [0.2.0] - 2026-12-27
 
 - Add AXI-style CLI (`docs/axi-cli.md`) with compact TOON output by default, `--format json`, and `--full` expansion.

@@ -181,19 +181,45 @@ def eligible_candidates(candidates,allow_warnings=False,allow_tradeoffs=False,*,
         return True
     return [c for c in candidates if c.metrics and not c.error and allowed(c.metrics) and (allow_tradeoffs or not c.review_required)]
 
+def _candidate_score(candidate, base_metrics, objective):
+    m = candidate.metrics
+    if objective == "time":
+        return (m.seconds, m.grams, m.waste_grams, candidate.orientation != "original")
+    if objective == "material":
+        return (m.grams, m.seconds, m.waste_grams, candidate.orientation != "original")
+    if objective == "waste":
+        return (m.waste_grams, m.grams, m.seconds, candidate.orientation != "original")
+    return (m.seconds / base_metrics.seconds + m.grams / base_metrics.grams, m.waste_grams, candidate.orientation != "original")
+
+
 def select_winner(candidates, objective="balanced", allow_warnings=False, allow_tradeoffs=False, *, warning_policy=None):
     if objective not in OBJECTIVES: raise ValueError(f"Unknown objective: {objective}")
     valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
     if not valid: return None
     base=next((c.metrics for c in candidates if c.orientation=="original" and c.metrics and not c.error),None)
     if base is None: return None  # do not promise improvement without a baseline
-    def score(c):
-        m=c.metrics
-        if objective=="time": return (m.seconds,m.grams,m.waste_grams,c.orientation!="original")
-        if objective=="material": return (m.grams,m.seconds,m.waste_grams,c.orientation!="original")
-        if objective=="waste": return (m.waste_grams,m.grams,m.seconds,c.orientation!="original")
-        return (m.seconds/base.seconds + m.grams/base.grams,m.waste_grams,c.orientation!="original")
-    return min(valid,key=score)
+    return min(valid, key=lambda c: _candidate_score(c, base, objective))
+
+
+def select_review_alternative(candidates, winner, objective="balanced", allow_warnings=False, allow_tradeoffs=False, *, warning_policy=None):
+    if objective not in OBJECTIVES:
+        raise ValueError(f"Unknown objective: {objective}")
+    if allow_tradeoffs:
+        return None
+    original_cand = next((c for c in candidates if c.orientation == "original" and c.metrics and not c.error), None)
+    if original_cand is None:
+        return None
+    review_valid = [
+        c for c in eligible_candidates(candidates, allow_warnings, allow_tradeoffs=True, warning_policy=warning_policy)
+        if c.review_required
+    ]
+    if not review_valid:
+        return None
+    best_review = min(review_valid, key=lambda c: _candidate_score(c, original_cand.metrics, objective))
+    ref = winner if (winner is not None and winner.metrics and not winner.error) else original_cand
+    if _candidate_score(best_review, original_cand.metrics, objective) < _candidate_score(ref, original_cand.metrics, objective):
+        return best_review
+    return None
 
 def _profile_args(machine, process, filament):
     inputs=(machine,process,filament)
@@ -301,6 +327,19 @@ def _save_report(directory, report):
           f"Objective: {report['objective']}; warning policy: {warning_policy}; selected: {report['winner'] or 'none'}"]
     if report.get("baseline_warnings"):
         rows.append("Baseline warnings: " + "; ".join(report["baseline_warnings"]))
+    alt = report.get("review_alternative")
+    if isinstance(alt, dict):
+        vs_b = alt.get("vs_baseline") or {}
+        parts = [f"vs baseline: time={vs_b.get('time_percent', '-')}% / material={vs_b.get('material_percent', '-')}%"]
+        vs_w = alt.get("vs_winner")
+        if isinstance(vs_w, dict):
+            parts.append(f"vs winner: time={vs_w.get('time_percent', '-')}% / material={vs_w.get('material_percent', '-')}%")
+        diff = alt.get("profile_diff") or {}
+        if isinstance(diff, dict) and diff:
+            diff_str = ", ".join(f"{k}: {v.get('before')} -> {v.get('after')}" for k, v in diff.items())
+            parts.append(f"diff: {diff_str}")
+        parts.append(f"export: slicerx export-candidate {directory} {alt.get('name')}")
+        rows.append(f"Review alternative: {alt.get('name')} ({alt.get('group', 'review')}) — " + "; ".join(parts))
     rows += ["",
              "| Orientation | Time (s) | Filament (g) | AMS flush (g) | Prime tower (g) | Supports (g) | Changes | Status |",
              "|---|---:|---:|---:|---:|---:|---:|---|"]
@@ -503,6 +542,31 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
         write_project(Path(winner.path),output/"best-project.3mf",project_config(Path(winner.path)),strip_slice=True)
     baseline_profile = base.profile if base else {}
     baseline_warnings = sorted(_warning_set(base.warnings)) if base else []
+    best_review = select_review_alternative(candidates, winner, objective, effective_allow, allow_tradeoffs, warning_policy=policy)
+    review_alternative = None
+    if best_review and base:
+        bm = best_review.metrics
+        review_alternative = {
+            "name": best_review.orientation,
+            "group": best_review.group,
+            "profile_diff": _profile_diff(baseline_profile, bm.profile),
+            "seconds": bm.seconds,
+            "grams": bm.grams,
+            "support_grams": bm.support_grams,
+            "waste_grams": bm.waste_grams,
+            "changes": bm.changes,
+            "sliced_3mf": str(Path(best_review.path)),
+            "vs_baseline": {
+                "time_percent": round(100 * (base.seconds - bm.seconds) / base.seconds, 2),
+                "material_percent": round(100 * (base.grams - bm.grams) / base.grams, 2),
+            },
+        }
+        if winner and winner.metrics:
+            wm = winner.metrics
+            review_alternative["vs_winner"] = {
+                "time_percent": round(100 * (wm.seconds - bm.seconds) / wm.seconds, 2),
+                "material_percent": round(100 * (wm.grams - bm.grams) / wm.grams, 2),
+            }
     report_candidates = []
     for c in candidates:
         inherited, added = classify_warnings(base.warnings, c.metrics.warnings) if c.metrics and base else ([], [])
@@ -517,6 +581,7 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
             "unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),"objective":objective,
             "warning_policy":policy,"allow_warnings":effective_allow,"allow_tradeoffs":allow_tradeoffs,"search":search,"budget":budget,
             "pareto":pareto(candidates,effective_allow,allow_tradeoffs,warning_policy=policy),"winner":winner.orientation if winner else None,
+            "review_alternative":review_alternative,
             "best_3mf":str(output/"best.3mf") if winner else None,
             "best_project_3mf":str(output/"best-project.3mf") if winner else None,
             "estimate_scope":"OrcaSlicer CLI estimate; match the installed GUI printer vendor before comparing times; not a measured print",
@@ -630,6 +695,57 @@ def verify_target(target: Path, source: Path | None = None, *, check_report_sour
             checks[-1]["mode"] = mode
     return {"ok": all(c["ok"] for c in checks), "target": str(target), "checks": checks,
             "unverified": list(UNVERIFIED)}
+
+
+def export_candidate(run_dir: Path, candidate_name: str, out_path: Path | None = None) -> dict:
+    """Export an already-sliced, geometry-verified candidate as an editable project 3MF."""
+    run_dir = Path(run_dir).resolve()
+    if not run_dir.is_dir():
+        raise ValueError(f"Run directory not found: {run_dir}")
+    report_path = run_dir / "report.json"
+    if not report_path.is_file():
+        raise ValueError(f"Missing report.json in run directory: {run_dir}")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or not isinstance(report.get("candidates"), list):
+        raise ValueError("Invalid report.json structure")
+    entry = next(
+        (
+            c for c in report["candidates"]
+            if isinstance(c, dict) and (c.get("orientation") == candidate_name or c.get("name") == candidate_name)
+        ),
+        None,
+    )
+    if entry is None:
+        raise ValueError(f"Candidate not found in report.json: {candidate_name}")
+    if entry.get("error"):
+        raise ValueError(f"Candidate {candidate_name} failed: {entry['error']}")
+    if entry.get("geometry_verified") is not True:
+        raise ValueError(f"Candidate {candidate_name} did not pass geometry verification")
+    sliced_path = (run_dir / candidate_name / "sliced.3mf").resolve()
+    if not sliced_path.is_relative_to(run_dir):
+        raise ValueError(f"Invalid candidate path: {candidate_name}")
+    if not sliced_path.is_file():
+        raise ValueError(f"Missing sliced.3mf for candidate {candidate_name}: {sliced_path}")
+    if out_path is None:
+        dest = (run_dir / f"{candidate_name}-project.3mf").resolve()
+        if not dest.is_relative_to(run_dir):
+            raise ValueError(f"Invalid output path for candidate: {candidate_name}")
+    else:
+        dest = Path(out_path).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    cfg = project_config(sliced_path)
+    validate_offline_config(cfg)
+    write_project(sliced_path, dest, cfg, strip_slice=True)
+    return {
+        "ok": True,
+        "candidate": candidate_name,
+        "group": entry.get("group", "orientation"),
+        "review": bool(entry.get("review_required", False)),
+        "profile_diff": dict(entry.get("profile_diff") or {}),
+        "source_sliced_3mf": str(sliced_path),
+        "output_project_3mf": str(dest),
+        "output_sha256": _hash(dest),
+    }
 
 
 def diff_slices(baseline: Path, candidate: Path) -> dict:

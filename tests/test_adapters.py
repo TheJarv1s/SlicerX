@@ -87,7 +87,21 @@ class AdaptersTest(unittest.TestCase):
         def fake_opt(source, output, exe, **kwargs):
             opt_calls.append(source)
             output.mkdir()
-            return _full_report()
+            return {
+                **_full_report(),
+                "review_alternative": {
+                    "name": "support-tree",
+                    "group": "support",
+                    "profile_diff": {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+                    "seconds": 80.0,
+                    "grams": 9.0,
+                    "support_grams": 1.0,
+                    "waste_grams": 0.5,
+                    "changes": 0,
+                    "sliced_3mf": "support-tree/sliced.3mf",
+                    "vs_baseline": {"time_percent": 20.0, "material_percent": 25.0},
+                },
+            }
 
         with patch("slicerx.jobs.optimize", side_effect=fake_opt):
             with Jobs(self.root, self.root / "orca.exe") as jobs:
@@ -164,9 +178,11 @@ class AdaptersTest(unittest.TestCase):
                     status, comp = self._http(port, "GET", f"/jobs/{job_id}")
                     self.assertEqual(status, 200)
                     self.assertNotIn("baseline_profile", comp["report"])
+                    self.assertEqual(comp["report"]["review_alternative"]["name"], "support-tree")
                     status, full = self._http(port, "GET", f"/jobs/{job_id}?full=1")
                     self.assertEqual(status, 200)
                     self.assertIn("baseline_profile", full["report"])
+                    self.assertEqual(full["report"]["review_alternative"]["name"], "support-tree")
                     # GET /jobs list compact vs full
                     status, listing = self._http(port, "GET", "/jobs")
                     self.assertEqual(status, 200)
@@ -254,6 +270,22 @@ class AdaptersTest(unittest.TestCase):
             with patch.object(jobs, "status", return_value={"job_id": "a" * 32, "status": "complete", "report": _full_report()}):
                 self.assertNotIn("baseline_profile", tools["slicerx_status"]("a" * 32)["report"])
                 self.assertIn("baseline_profile", tools["slicerx_status"]("a" * 32, full=True)["report"])
+            alt = {
+                "name": "support-tree",
+                "group": "support",
+                "profile_diff": {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+                "seconds": 80.0,
+                "grams": 9.0,
+                "support_grams": 1.0,
+                "waste_grams": 0.5,
+                "changes": 0,
+                "sliced_3mf": "support-tree/sliced.3mf",
+                "vs_baseline": {"time_percent": 20.0, "material_percent": 25.0},
+            }
+            rep_with_alt = {**_full_report(), "review_alternative": alt}
+            with patch.object(jobs, "status", return_value={"job_id": "c" * 32, "status": "complete", "report": rep_with_alt}):
+                self.assertEqual(tools["slicerx_status"]("c" * 32)["report"]["review_alternative"]["name"], "support-tree")
+                self.assertEqual(tools["slicerx_status"]("c" * 32, full=True)["report"]["review_alternative"]["name"], "support-tree")
             self.assertIn("ok", tools["slicerx_doctor"]())
             plan = tools["slicerx_plan"](
                 "part.stl",

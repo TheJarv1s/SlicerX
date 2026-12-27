@@ -17,7 +17,7 @@ Agents can orient themselves in a single command before slicing:
 | Command | Behavior |
 | --- | --- |
 | `slicerx` / `slicerx home` | Compact AXI home card listing version, operations, and next step (`slicerx doctor`) |
-| `slicerx --version` | Prints `slicerx 0.2.0` and exits `0` |
+| `slicerx --version` | Prints `slicerx 0.3.0` and exits `0` |
 | `slicerx doctor [--workspace <dir>] [--orca <exe>]` | Checks Python, workspace writability, and OrcaSlicer capabilities (`--export-statistics`, version) |
 | `slicerx operations [--query <term>]` | Lists discoverable operations with mutation flags and summaries |
 | `slicerx schema <operation>` | Prints input JSON Schema, exit codes, and summary fields for an operation |
@@ -28,6 +28,8 @@ Agents can orient themselves in a single command before slicing:
 - **`--format json`**: emits structured JSON instead of TOON (accepted both globally and after a subcommand).
 - **`--full`**: expands compact summaries to include full embedded profiles, geometry hashes, and complete `report.json` / `metrics` payloads.
 - **`--workers <1..4>`**: runs independent slicing candidates in parallel on `optimize` and `execute` while preserving deterministic plan order in the output report.
+- **`--warning-policy {no-new,strict,allow}`**: defaults to `no-new` (allows warnings inherited from the baseline while blocking any candidate with new warnings); `strict` blocks all warnings; `allow` (or compatibility alias `--allow-warnings`) allows all warnings for analytical comparison.
+- **`review_alternative` & `export-candidate`**: when `allow_tradeoffs` is `false` and an eligible `review: yes` candidate strictly beats the current winner (or baseline), it is surfaced as `review_alternative` in `report.json`, compact JSON, TOON, `report.md`, MCP `slicerx_status`, and REST `GET /jobs/{id}`. Export it to a cache-free editable `.3mf` without re-slicing via `slicerx export-candidate <run_dir> <candidate> [--out <path.3mf>]`.
 
 ## Safety guarantees
 
@@ -95,12 +97,14 @@ uv run slicerx verify ".\runs\run-01" --source ".\part.3mf"
 
 # 5. Compare two sliced plates (add --format json for raw JSON)
 uv run slicerx diff ".\part.3mf" ".\runs\run-01\best.3mf"
+# 6. Export a highlighted review alternative without re-running OrcaSlicer
+uv run slicerx export-candidate ".\runs\run-01" "support-tree"
 ```
 
 ## Honest limitations
 
-- SlicerX v0.2.0 is **not officially certified** by AXI or `axi.md`; this document describes its compatibility design for community catalog submission.
-- Live slicing currently targets **Windows** with an installed **OrcaSlicer 2.5.4+** build supporting `--export-statistics`.
+- SlicerX v0.3.0 is **not officially certified** by AXI or `axi.md`; this document describes its compatibility design for community catalog submission.
+- Live slicing currently targets **Windows** with an installed **OrcaSlicer 2.5.4+ / 2.5.5** build supporting `--export-statistics`.
 - Optimization is limited to **single-plate** native project 3MF files or STL files with three complete exported JSON presets.
 - Slicer estimates and archive checks cannot guarantee physical bed adhesion, structural strength, overhang finish, or support removal. Always review `best-project.3mf` in OrcaSlicer GUI before printing.
 - No printer connectivity, remote upload, or print-start command exists anywhere in SlicerX.

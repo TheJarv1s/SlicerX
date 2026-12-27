@@ -18,6 +18,7 @@ from .engine import (
     SliceError,
     build_plan,
     diff_slices,
+    export_candidate,
     inspect_source,
     normalize_warning_policy,
     optimize,
@@ -327,6 +328,11 @@ def _build_parser() -> argparse.ArgumentParser:
     dif.add_argument("baseline", type=Path)
     dif.add_argument("candidate", type=Path)
 
+    exp = sub.add_parser("export-candidate", parents=[globals_parent], help="Export a validated candidate to an editable project 3MF")
+    exp.add_argument("run_dir", type=Path)
+    exp.add_argument("candidate", help="Candidate name from report.json")
+    exp.add_argument("--out", type=Path, help="Output project 3MF path (default: <run_dir>/<candidate>-project.3mf)")
+
     jobs_p = sub.add_parser("jobs", parents=[globals_parent], help="Inspect local job queue and receipts")
     jobs_sub = jobs_p.add_subparsers(dest="jobs_action", required=True)
     j_list = jobs_sub.add_parser("list", parents=[globals_parent], help="List local jobs")
@@ -499,6 +505,9 @@ def main(argv=None):
             return 0 if result["ok"] else 2
         if args.action == "diff":
             _print(diff_slices(args.baseline, args.candidate), args)
+            return 0
+        if args.action == "export-candidate":
+            _print(export_candidate(args.run_dir, args.candidate, args.out), args)
             return 0
         if args.action == "jobs":
             return _handle_jobs(args)

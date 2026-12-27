@@ -497,3 +497,97 @@ class CliV2Test(unittest.TestCase):
             ])
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out_leg_t)["winner"], "original")
+
+    def test_export_candidate_success_and_fail_closed(self):
+        from slicerx.engine import inspect_source
+
+        run_dir = self.root / "exp-run"
+        cand_dir = run_dir / "support-tree"
+        cand_dir.mkdir(parents=True)
+        sliced = cand_dir / "sliced.3mf"
+        artifact(sliced, time=80.0, weight=9.0)
+        cfg = project_config(sliced)
+        cfg.update({"enable_support": "1", "support_type": "tree(auto)"})
+        tmp_cfg = cand_dir / "tmp.3mf"
+        write_project(sliced, tmp_cfg, cfg, strip_slice=False)
+        tmp_cfg.replace(sliced)
+
+        report = {
+            "schema": 3,
+            "input_sha256": "a" * 64,
+            "candidates": [
+                {
+                    "orientation": "support-tree",
+                    "group": "support",
+                    "review_required": True,
+                    "geometry_verified": True,
+                    "error": None,
+                    "profile_diff": {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+                },
+                {
+                    "orientation": "broken",
+                    "group": "settings",
+                    "review_required": True,
+                    "geometry_verified": False,
+                    "error": "slicer crashed",
+                    "profile_diff": {},
+                },
+                {
+                    "orientation": "unverified",
+                    "group": "settings",
+                    "review_required": True,
+                    "geometry_verified": False,
+                    "error": None,
+                    "profile_diff": {},
+                },
+                {
+                    "orientation": "missing-file",
+                    "group": "support",
+                    "review_required": True,
+                    "geometry_verified": True,
+                    "error": None,
+                    "profile_diff": {},
+                },
+            ],
+        }
+        (run_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+        # Default --out path: <run_dir>/<candidate>-project.3mf (JSON output)
+        code, out = _run_cli(["export-candidate", str(run_dir), "support-tree", "--format", "json"])
+        self.assertEqual(code, 0, out)
+        res = json.loads(out)
+        expected_out = (run_dir / "support-tree-project.3mf").resolve()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["candidate"], "support-tree")
+        self.assertEqual(res["group"], "support")
+        self.assertTrue(res["review"])
+        self.assertEqual(res["profile_diff"], {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}})
+        self.assertEqual(Path(res["output_project_3mf"]), expected_out)
+        self.assertEqual(len(res["output_sha256"]), 64)
+        self.assertTrue(expected_out.is_file())
+        self.assertEqual(inspect_source(expected_out)["mode"], "project_preflight")
+        self.assertEqual(project_config(expected_out), project_config(sliced))
+
+        # Explicit --out path (TOON output)
+        custom_out = self.root / "custom" / "exported.3mf"
+        code, toon = _run_cli(["export-candidate", str(run_dir), "support-tree", "--out", str(custom_out)])
+        self.assertEqual(code, 0, toon)
+        self.assertIn("ok: true", toon)
+        self.assertIn("candidate: support-tree", toon)
+        self.assertTrue(custom_out.is_file())
+
+        # Fail-closed exit 2 cases
+        empty_dir = self.root / "empty-run"
+        empty_dir.mkdir()
+        for target_dir, cand in (
+            (empty_dir, "support-tree"),        # missing report.json
+            (run_dir, "does-not-exist"),        # unknown candidate
+            (run_dir, "broken"),                # candidate has error
+            (run_dir, "unverified"),            # geometry_verified is False
+            (run_dir, "missing-file"),          # missing sliced.3mf
+            (run_dir, "support-tree"),          # destination already exists
+        ):
+            with self.subTest(target=target_dir.name, cand=cand):
+                code, err_out = _run_cli(["export-candidate", str(target_dir), cand, "--format", "json"])
+                self.assertEqual(code, 2, err_out)
+                self.assertEqual(json.loads(err_out)["status"], "error")

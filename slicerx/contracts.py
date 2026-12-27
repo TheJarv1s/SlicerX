@@ -48,6 +48,9 @@ OPERATIONS = {op["name"]: op for op in (
                {"target": _PATH, "source": _PATH}, ["target"], ["ok", "checks", "unverified"]),
     _operation("diff", "Compare two sliced plates.",
                {"baseline": _PATH, "candidate": _PATH}, ["baseline", "candidate"], ["profile_diff"]),
+    _operation("export-candidate", "Export a validated candidate to an editable project 3MF without re-slicing.",
+               {"run_dir": _PATH, "candidate": _PATH, "out": _PATH}, ["run_dir", "candidate"],
+               ["ok", "candidate", "output_project_3mf", "output_sha256"], True),
     _operation("jobs", "List local jobs and their status.", {}, [], ["job_id", "status"]),
 )}
 

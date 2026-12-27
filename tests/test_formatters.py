@@ -185,3 +185,53 @@ class FormattersTest(unittest.TestCase):
         self.assertIn("baseline_warnings: W1 [level 3]", toon)
         self.assertIn("inherited_warn: W1 [level 3]", toon)
         self.assertIn("new_warn: W2 [level 2]", toon)
+
+    def test_review_alternative_toon_json_and_markdown(self):
+        import tempfile
+        from pathlib import Path
+        from slicerx.engine import _save_report
+
+        alt = {
+            "name": "support-tree",
+            "group": "support",
+            "profile_diff": {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+            "seconds": 750.0,
+            "grams": 42.5,
+            "support_grams": 10.0,
+            "waste_grams": 0.0,
+            "changes": 0,
+            "sliced_3mf": "/tmp/run/support-tree/sliced.3mf",
+            "vs_baseline": {"time_percent": 15.2, "material_percent": 12.4},
+            "vs_winner": {"time_percent": 8.1, "material_percent": 6.5},
+        }
+        report = {**_sample_report(winner="layout-rotate"), "objective": "balanced", "review_alternative": alt}
+        comp = compact_report(report)
+        self.assertEqual(comp["review_alternative"]["name"], "support-tree")
+        self.assertEqual(
+            comp["review_alternative"]["profile_diff"],
+            {"support_type": {"before": "normal(auto)", "after": "tree(auto)"}},
+        )
+        compact_json = json.loads(render_output(report, fmt="json", full=False))
+        self.assertEqual(compact_json["review_alternative"]["name"], "support-tree")
+        self.assertEqual(compact_json["review_alternative"]["vs_winner"], {"time_percent": 8.1, "material_percent": 6.5})
+
+        toon = render_output(report, fmt="toon", full=False)
+        alt_lines = [line for line in toon.splitlines() if line.startswith("review_alternative:")]
+        self.assertEqual(len(alt_lines), 1)
+        self.assertIn("support-tree", alt_lines[0])
+        self.assertIn("support_type: normal(auto) -> tree(auto)", alt_lines[0])
+        self.assertIn("time=15.2%", alt_lines[0])
+        self.assertIn("export-candidate", alt_lines[0])
+
+        # Verify compact_report omits review_alternative when None
+        comp_none = compact_report({**_sample_report(), "review_alternative": None})
+        self.assertNotIn("review_alternative", comp_none)
+
+        # Verify report.md includes review_alternative summary
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_dir = Path(tmpdir)
+            _save_report(run_dir, report)
+            md = (run_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("Review alternative: support-tree (support)", md)
+            self.assertIn("support_type: normal(auto) -> tree(auto)", md)
+            self.assertIn("export-candidate", md)
