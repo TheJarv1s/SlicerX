@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 from slicerx.jobs import Jobs
 from slicerx.mcp_server import build_server
-from slicerx.receipts import ReceiptConflictError
+from slicerx.receipts import OutcomeUnknownError, ReceiptConflictError
 from slicerx.rest import make_server
 
 
@@ -63,8 +63,8 @@ class AdaptersTest(unittest.TestCase):
             (self.root / f"{key}.json").write_text("{}", encoding="utf-8")
         self.token = "a" * 32
 
-    def _http(self, port, method, path, body=None, headers=None):
-        hdrs = {"Authorization": f"Bearer {self.token}"}
+    def _http(self, port, method, path, body=None, headers=None, auth=True):
+        hdrs = {"Authorization": f"Bearer {self.token}"} if auth else {}
         if headers:
             hdrs.update(headers)
         data = None
@@ -76,10 +76,16 @@ class AdaptersTest(unittest.TestCase):
             with urlopen(req, timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+            finally:
+                exc.close()
 
     def test_rest_endpoints_and_idempotency(self):
+        opt_calls = []
+
         def fake_opt(source, output, exe, **kwargs):
+            opt_calls.append(source)
             output.mkdir()
             return _full_report()
 
@@ -91,16 +97,27 @@ class AdaptersTest(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    # Unauthorized
+                    # Unauthorized: missing token and wrong token
+                    status, _ = self._http(port, "GET", "/health", auth=False)
+                    self.assertEqual(status, 401)
                     status, _ = self._http(port, "GET", "/health", headers={"Authorization": "Bearer wrong"})
                     self.assertEqual(status, 401)
                     # Origin rejected
                     status, _ = self._http(port, "GET", "/health", headers={"Origin": "https://evil.example"})
                     self.assertEqual(status, 403)
+                    # Health
+                    status, health = self._http(port, "GET", "/health")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(health, {"status": "ok", "offline_only": True})
                     # Doctor
                     status, doc = self._http(port, "GET", "/doctor")
                     self.assertEqual(status, 200)
                     self.assertIn("ok", doc)
+                    # Workspace escape rejected
+                    status, _ = self._http(port, "POST", "/inspect", {"path": "../escape.3mf"})
+                    self.assertEqual(status, 400)
+                    status, _ = self._http(port, "POST", "/plan", {"input": "../escape.stl"})
+                    self.assertEqual(status, 400)
                     # Plan
                     status, plan = self._http(port, "POST", "/plan", {
                         "input": "part.stl",
@@ -123,7 +140,24 @@ class AdaptersTest(unittest.TestCase):
                     self.assertEqual(status, 202)
                     job_id = queued["job_id"]
                     jobs.wait(job_id, 5)
-                    # Conflicting Idempotency-Key vs body request_id
+                    self.assertEqual(len(opt_calls), 1)
+                    # Replay with same Idempotency-Key and body
+                    status, replayed = self._http(port, "POST", "/jobs", submit_body, headers={"Idempotency-Key": "idem.1"})
+                    self.assertEqual(status, 202)
+                    self.assertEqual(replayed["job_id"], job_id)
+                    self.assertEqual(replayed["status"], "complete")
+                    self.assertEqual(len(opt_calls), 1)
+                    # Real ReceiptConflictError: same Idempotency-Key with different body -> 409
+                    status, err = self._http(
+                        port,
+                        "POST",
+                        "/jobs",
+                        {**submit_body, "objective": "time"},
+                        headers={"Idempotency-Key": "idem.1"},
+                    )
+                    self.assertEqual(status, 409)
+                    self.assertIn("error", err)
+                    # Conflicting Idempotency-Key vs body request_id -> 400
                     status, _ = self._http(port, "POST", "/jobs", {**submit_body, "request_id": "other.1"}, headers={"Idempotency-Key": "idem.1"})
                     self.assertEqual(status, 400)
                     # Compact vs full GET /jobs/{id}
@@ -133,10 +167,14 @@ class AdaptersTest(unittest.TestCase):
                     status, full = self._http(port, "GET", f"/jobs/{job_id}?full=1")
                     self.assertEqual(status, 200)
                     self.assertIn("baseline_profile", full["report"])
-                    # GET /jobs list
+                    # GET /jobs list compact vs full
                     status, listing = self._http(port, "GET", "/jobs")
                     self.assertEqual(status, 200)
                     self.assertEqual(len(listing["jobs"]), 1)
+                    self.assertNotIn("baseline_profile", listing["jobs"][0]["report"])
+                    status, listing_full = self._http(port, "GET", "/jobs?full=1")
+                    self.assertEqual(status, 200)
+                    self.assertIn("baseline_profile", listing_full["jobs"][0]["report"])
                     # POST /inspect compact vs full
                     with patch.object(jobs, "inspect", return_value=_full_metrics()):
                         status, insp_c = self._http(port, "POST", "/inspect", {"path": "part.3mf"})
@@ -154,11 +192,12 @@ class AdaptersTest(unittest.TestCase):
                         status, dif = self._http(port, "POST", "/diff", {"baseline": "part.3mf", "candidate": "part.3mf"})
                         self.assertEqual(status, 200)
                         self.assertEqual(dif["deltas"]["seconds"], 0)
-                    # ReceiptConflictError -> 409
-                    with patch.object(jobs, "submit", side_effect=ReceiptConflictError("already used")):
-                        status, err = self._http(port, "POST", "/jobs", submit_body, headers={"Idempotency-Key": "idem.1"})
+                    # OutcomeUnknownError -> 409
+                    with patch.object(jobs, "submit", side_effect=OutcomeUnknownError("uncertain outcome")):
+                        status, err = self._http(port, "POST", "/jobs", submit_body, headers={"Idempotency-Key": "idem.unk"})
                         self.assertEqual(status, 409)
-                        self.assertIn("already used", err["error"])
+                        self.assertEqual(err["status"], "outcome-unknown")
+                        self.assertIn("uncertain outcome", err["error"])
                 finally:
                     server.shutdown()
                     server.server_close()

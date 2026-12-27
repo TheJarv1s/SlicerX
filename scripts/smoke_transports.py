@@ -66,17 +66,30 @@ async def verify_mcp(root,exe,expected_filaments,expected_winner,timeout):
         async with ClientSession(read,write) as session:
             await session.initialize()
             tools={t.name for t in (await session.list_tools()).tools}
-            assert tools=={'slicerx_submit','slicerx_status','slicerx_inspect'},tools
+            expected_tools={'slicerx_submit','slicerx_status','slicerx_inspect','slicerx_doctor','slicerx_plan','slicerx_verify','slicerx_diff'}
+            assert tools==expected_tools,tools
+            doc=unpack(await session.call_tool('slicerx_doctor',{}))
+            assert doc['ok'],doc
+            plan=unpack(await session.call_tool('slicerx_plan',req_body(timeout)))
+            assert plan['stage1_orientations'],plan
             start=unpack(await session.call_tool('slicerx_submit',req_body(timeout)))
             deadline=time.monotonic()+timeout*9+60
             while time.monotonic()<deadline:
                 status=unpack(await session.call_tool('slicerx_status',{'job_id':start['job_id']}))
                 if status['status'] not in ('queued','running'):break
                 await asyncio.sleep(.5)
-            path,report=verify_result(status,root,expected_filaments,expected_winner)
+            assert status['status']=='complete',status
+            assert 'baseline_profile' not in status['report'],status
+            assert 'artifacts' in status['report'],status
+            full_status=unpack(await session.call_tool('slicerx_status',{'job_id':start['job_id'],'full':True}))
+            path,report=verify_result(full_status,root,expected_filaments,expected_winner)
             inspected=unpack(await session.call_tool('slicerx_inspect',{'path':path}))
-            assert inspected['filament_ids']==expected_filaments,inspected
-            print('MCP: three tools, actual submit/status/inspect PASS;',report['winner'],flush=True)
+            assert inspected['filament_ids']==expected_filaments and 'profile' not in inspected,inspected
+            inspected_full=unpack(await session.call_tool('slicerx_inspect',{'path':path,'full':True}))
+            assert inspected_full['filament_ids']==expected_filaments and 'profile' in inspected_full,inspected_full
+            ver=unpack(await session.call_tool('slicerx_verify',{'target':path}))
+            assert ver['ok'],ver
+            print('MCP: 7 tools, doctor/plan/submit/status/inspect/verify PASS;',report['winner'],flush=True)
             return report
 
 
@@ -96,7 +109,9 @@ def verify_rest(root,exe,expected_filaments,expected_winner,timeout):
                 finally:c.close()
             try:
                 assert req('GET','/health',auth=False)[0]==401
-                assert req('GET','/health')[1]['offline_only']
+                code,health=req('GET','/health');assert code==200 and health['offline_only']
+                code,doc=req('GET','/doctor');assert code==200 and doc['ok'],doc
+                code,plan=req('POST','/plan',req_body(timeout));assert code==200 and plan['stage1_orientations'],plan
                 assert req('POST','/inspect',{'path':'../not-authorized.3mf'})[0]==400
                 code,start=req('POST','/jobs',req_body(timeout));assert code==202
                 deadline=time.monotonic()+timeout*9+60
@@ -104,9 +119,18 @@ def verify_rest(root,exe,expected_filaments,expected_winner,timeout):
                     code,status=req('GET','/jobs/'+start['job_id']);assert code==200
                     if status['status'] not in ('queued','running'):break
                     time.sleep(.5)
-                path,report=verify_result(status,root,expected_filaments,expected_winner)
-                code,ins=req('POST','/inspect',{'path':path});assert code==200 and ins['filament_ids']==expected_filaments
-                print('REST: health/auth/path/actual submit/status/inspect PASS;',report['winner'],flush=True)
+                assert status['status']=='complete',status
+                assert 'baseline_profile' not in status['report'],status
+                assert 'artifacts' in status['report'],status
+                code,full_status=req('GET','/jobs/'+start['job_id']+'?full=1');assert code==200
+                path,report=verify_result(full_status,root,expected_filaments,expected_winner)
+                code,ins=req('POST','/inspect',{'path':path})
+                assert code==200 and ins['filament_ids']==expected_filaments and 'profile' not in ins,ins
+                code,ins_full=req('POST','/inspect?full=1',{'path':path})
+                assert code==200 and ins_full['filament_ids']==expected_filaments and 'profile' in ins_full,ins_full
+                code,ver=req('POST','/verify',{'target':path})
+                assert code==200 and ver['ok'],ver
+                print('REST: health/auth/doctor/plan/path/submit/status/inspect/verify PASS;',report['winner'],flush=True)
                 return report
             finally:server.shutdown();t.join()
 

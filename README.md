@@ -3,7 +3,7 @@
 [![Offline tests](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/TheJarv1s/SlicerX/actions/workflows/tests.yml)
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Version](https://img.shields.io/badge/Version-0.1.1-2e6e52)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.2.0-2e6e52)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/License-MIT-298C79)](LICENSE)
 
 **English** · [Русский](README.ru.md)
@@ -20,20 +20,20 @@ Optimize 3D print preparation with real OrcaSlicer slicing, rather than a heuris
 
 Actual OrcaSlicer Preview screenshots after two new GUI slices of separate test copies. Green = supports. Click either for the full window, including the displayed positive material totals and times.
 
-| GUI re-slice | Estimated time | Total PETG | Supports |
-| --- | ---: | ---: | ---: |
-| Normal supports, 0.20 mm | 18h 43m | 444.00 g | 236.41 g |
-| Tree supports, 0.24 mm | **17h 38m** | **337.58 g** | **126.52 g** |
+| Bambu-mode CLI / GUI | Estimated time | Total PETG | Supports | Layers |
+| --- | ---: | ---: | ---: | ---: |
+| Normal supports, 0.20 mm | 17h 24m 29s | 444.00 g | 236.41 g | 1107 |
+| Tree supports, 0.24 mm | **14h 44m 13s** | **337.58 g** | **126.52 g** | 814 |
 
-**24.0% less filament and 5.8% less estimated time (1h 05m)** in the GUI repeat. Original CLI comparison estimated 444.0 → 337.6 g and 17h 24m → 14h 44m; the GUI takes longer and is the more conservative public result. A separate CLI run at 0.20 mm using tree supports saved 22.9% material. GUI test copies needed an explicit relative-extrusion counter reset at each layer for project validation and were re-sliced; original files are unchanged. These remain analytical estimates, not physical measurements. Review the stock printer profile and all warnings before printing. [Complete CLI and GUI benchmark and limitations](docs/benchmark-castle.md).
+**24.0% less filament (23.97%) and 15.3% less estimated time (15.34%)** in both OrcaSlicer 2.5.4 CLI and GUI with the matching Bambu P1S vendor preset (`62669.7 s -> 53053.4 s`, `444.00 g -> 337.58 g`). Earlier generic-mode GUI preview without the matching vendor preset reported `18h 43m -> 17h 38m` (**−5.8% time**, same **−24.0% material**); see [project round-trip compatibility](docs/project-roundtrip.md) and [complete CLI and GUI benchmark](docs/benchmark-castle.md). A separate CLI run at 0.20 mm using tree supports saved 22.9% material. These remain analytical estimates, not physical measurements. Review the stock printer profile and all warnings before printing.
 
 ## Interfaces
 
 | Interface | Best for |
 | --- | --- |
-| **CLI** | Repeatable experiments and JSON reports |
-| **MCP** | Local automation and agent workflows |
-| **HTTP** | Local applications through authenticated REST |
+| **AXI CLI** | Agent-facing discovery, compact TOON/JSON reports, and idempotent two-phase runs ([guide](docs/axi-cli.md)) |
+| **MCP** | Local automation and agent workflows (7 tools) |
+| **HTTP** | Local applications through authenticated loopback REST |
 
 ## Requirements
 
@@ -75,7 +75,20 @@ uv run slicerx optimize ".\part.stl" --out ".\comparison-02" --machine ".\machin
 
 `--orca` can set an exact executable. Otherwise the Windows installed Orca program is selected, then an optional locally provisioned portable copy, then PATH. A compatible build with `--export-statistics` is required. No cloud API keys or subscription.
 
-Output: `report.json`, `report.md`, per-orientation archives/logs, and `best.3mf` (sliced evidence) plus `best-project.3mf` (editable project without cached G-code/statistics) only if a candidate passes policy. Open the editable project in OrcaSlicer with the matching printer vendor; review native profile warnings. See [project round-trip compatibility and estimates](docs/project-roundtrip.md). Exit 0: recommendation; 3: comparison complete, no recommended candidate; 2: invalid input or infrastructure error.
+Output: `report.json`, `report.md`, per-orientation archives/logs, and `best.3mf` (sliced evidence) plus `best-project.3mf` (editable project without cached G-code/statistics) only if a candidate passes policy. By default, CLI stdout uses **compact TOON** format for token efficiency; pass `--format json` for JSON and `--full` for complete embedded profiles and geometry hashes. Open the editable project in OrcaSlicer with the matching printer vendor; review native profile warnings. See [project round-trip compatibility and estimates](docs/project-roundtrip.md). Exit codes: `0` recommendation, `3` comparison complete with no recommended candidate, `2` invalid input/conflict/infrastructure error, `4` `outcome-unknown`.
+
+## AXI CLI
+
+SlicerX 0.2.0 ships an agent-ergonomic CLI built for shell automation (prepared for the `axi.md` community catalog; not officially certified). See [docs/axi-cli.md](docs/axi-cli.md) for exit codes, HTTP status mappings, safety guarantees, and a PowerShell workflow.
+
+- Discovery: `slicerx` / `slicerx home`, `slicerx --version`, `slicerx doctor`, `slicerx operations [--query <term>]`, `slicerx schema <operation>`.
+- Two-phase execution & receipts: `slicerx plan ... --save-plan plan.json`, then `slicerx execute --plan plan.json --out <new-dir> --confirm --request-id <id>` (atomic `at-most-once` receipts, `--workers 1..4` parallel slicing).
+- Inspection & queue: `slicerx inspect <file>`, `slicerx verify <target> [--source <input>]`, `slicerx diff <baseline> <candidate>`, `slicerx jobs list|status|receipt`.
+- Output flags: default compact **TOON**, `--format json` for raw JSON, `--full` for complete profiles/hashes/reports.
+
+```powershell
+uv run slicerx optimize ".\part.3mf" --out ".\comparison-01" --format json --workers 2
+```
 
 ## MCP stdio
 
@@ -101,7 +114,7 @@ $root=(Get-Location).Path; $workspace=(Resolve-Path -LiteralPath (Read-Host 'Exi
 }
 ```
 
-Tools: `slicerx_submit` (returns job ID), `slicerx_status` (poll), `slicerx_inspect` (verified slice metrics). One local job at a time; at most 8 active/queued. Separate workspace-owned output directory .slicerx-jobs. Completed reports are persisted; running jobs are not automatically restarted. No printer connectivity or external HTTP endpoint.
+Tools (7): `slicerx_submit` (returns job ID), `slicerx_status` (poll; compact by default, `full=True` for full report), `slicerx_inspect` (verified slice metrics; compact by default, `full=True` for full profile), `slicerx_doctor`, `slicerx_plan`, `slicerx_verify`, and `slicerx_diff`. One local job at a time; at most 8 active/queued. Separate workspace-owned output directory `.slicerx-jobs`. Completed reports are persisted; running jobs are not automatically restarted. No printer connectivity or external HTTP endpoint.
 
 ## REST API
 
@@ -109,7 +122,7 @@ Tools: `slicerx_submit` (returns job ID), `slicerx_status` (poll), `slicerx_insp
 $env:SLICERX_WORKSPACE=(Resolve-Path -LiteralPath (Read-Host 'Existing models folder')).Path; $env:SLICERX_API_TOKEN=[guid]::NewGuid().ToString('N'); uv run python -m slicerx.rest
 ```
 
-The server is opt-in and listens only on 127.0.0.1:8766. Bearer token is required. Endpoints: GET /health, POST /jobs, GET /jobs/{id}, POST /inspect. Example body for POST /jobs (replace the relative model filename): {"input":"part.3mf","orientations":["original","x90","x-90"],"objective":"balanced"}. No browser origins, no arbitrary output paths or command parameters. Run one transport instance per workspace for this release. Job state shared in-process, not across separately launched processes; completed report is reusable on disk.
+The server is opt-in and listens only on `127.0.0.1:8766`. Bearer token is required (browser `Origin` headers rejected with `403`). Endpoints: `GET /health`, `GET /doctor`, `GET /jobs`, `GET /jobs/{id}`, `POST /jobs` (supports `Idempotency-Key` header; `400` on body mismatch, `409` on conflict/`outcome-unknown`), `POST /inspect`, `POST /plan`, `POST /verify`, `POST /diff`. Responses are compact by default; append `?full=1` on `GET /jobs`, `GET /jobs/{id}`, `POST /inspect`, or `POST /jobs` for full payloads. Example body for `POST /jobs` (replace the relative model filename): `{"input":"part.3mf","orientations":["original","x90","x-90"],"objective":"balanced"}`. No arbitrary output paths or command parameters. Run one transport instance per workspace for this release. Job state shared in-process, not across separately launched processes; completed report is reusable on disk.
 
 ## Expanded search
 
@@ -138,4 +151,4 @@ uv run python -m unittest discover -s tests -v
 
 ## Verification & license
 
-29 offline tests cover selection, archive and geometry validation, tuning policy and workspace boundaries. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).
+86 offline tests cover selection, archive and geometry validation, round-trip compatibility, tuning policy, TOON/JSON formatters, AXI CLI exit codes, atomic request receipts, workspace boundaries, MCP tools, and loopback REST endpoints. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).
