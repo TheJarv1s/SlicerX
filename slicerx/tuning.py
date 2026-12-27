@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import math
 from .engine import Candidate, SliceError, select_winner, eligible_candidates
+from .geometry import same_item_dimensions
 
 SEARCH_MODES={"orientation","layout","supports","settings","full"}
 ALLOWED_OVERRIDES={
@@ -73,13 +74,22 @@ def validate_overrides(overrides):
 def _rigid_shapes(geometry):
     # Shape moment is the mean squared vertex distance from each object's
     # centroid, invariant to rigid placement/rotation but sensitive to scaling
-    # and shifting colored volumes. Pair it with per-object mesh signatures.
-    return sorted((repr(o.get("mesh_signatures",[])),o["triangles"],float(o["shape_moment"]))
+    # and shifting colored volumes. Pair it with per-object mesh signatures
+    # and principal covariance eigenvalues when available.
+    return sorted((repr(o.get("mesh_signatures",[])),o["triangles"],float(o["shape_moment"]),o.get("principal_moments"))
                   for o in geometry["objects"])
 
 def same_rigid_shape(a,b):
     sa,sb=_rigid_shapes(a),_rigid_shapes(b)
-    return len(sa)==len(sb) and all(x[:2]==y[:2] and math.isclose(x[2],y[2],rel_tol=1e-5,abs_tol=.005) for x,y in zip(sa,sb))
+    if len(sa)!=len(sb):
+        return False
+    for x,y in zip(sa,sb):
+        if x[:2]!=y[:2] or not math.isclose(x[2],y[2],rel_tol=1e-5,abs_tol=.005):
+            return False
+        if x[3] is not None and y[3] is not None:
+            if len(x[3])!=3 or len(y[3])!=3 or not all(math.isclose(p,q,rel_tol=1e-4,abs_tol=0.01) for p,q in zip(x[3],y[3])):
+                return False
+    return True
 
 def validate_variant(base,actual,variant):
     validate_overrides(variant.overrides)
@@ -97,15 +107,8 @@ def validate_variant(base,actual,variant):
         b=sorted(o["bounds_mm"][5]-o["bounds_mm"][2] for o in actual.geometry["objects"])
         if any(abs(x-y)>.05 for x,y in zip(a,b)):raise SliceError("Placement changed object Z dimension")
     else:
-        expected=[]
-        for i,o in enumerate(base.geometry["objects"]):
-            d=[o["bounds_mm"][3+k]-o["bounds_mm"][k] for k in range(3)]
-            if i==variant.item_index:
-                permutation=(0,2,1) if variant.orientation in ("x90","x-90") else (2,1,0) if variant.orientation in ("y90","y-90") else (0,1,2)
-                d=[d[k] for k in permutation]
-            expected.append(tuple(round(x,3) for x in d))
-        actual_d=[tuple(round(o["bounds_mm"][3+k]-o["bounds_mm"][k],3) for k in range(3)) for o in actual.geometry["objects"]]
-        if len(expected)!=len(actual_d) or any(abs(x-y)>.05 for a,b in zip(sorted(expected),sorted(actual_d)) for x,y in zip(a,b)):
+        orientations=[variant.orientation if i==variant.item_index else "original" for i in range(len(base.geometry["objects"]))]
+        if not same_item_dimensions(base.geometry,actual.geometry,orientations,allow_inplane_rotation=True):
             raise SliceError("Per-object rotation changed expected dimensions")
 
 def rank_candidates(candidates,objective,allow_warnings,allow_tradeoffs):

@@ -338,6 +338,7 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
     candidates=[]
     base=None
     prepared_source=source
+    prepared_geometry=None
     expected_profile=None
     input_reset=False
     if source.suffix.lower()==".3mf":
@@ -352,7 +353,8 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
             candidate_source=prepared_source
             if source.suffix.lower()==".3mf" and o!="original":
                 candidate_source=work/"rotated-input.3mf"
-                rotate_project(prepared_source,candidate_source,o)
+                item_bounds=[obj["bounds_mm"] for obj in prepared_geometry["objects"]] if prepared_geometry is not None else None
+                rotate_project(prepared_source,candidate_source,o,item_bounds=item_bounds)
             args=build_command(exe,candidate_source,work,o,machine,process,filament,timeout=timeout)
             metrics=_slice_candidate(args,work,timeout,runner,exe)
             if expected_profile is not None:
@@ -363,16 +365,20 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
                     expected=_script_digest(expected_profile[source_key]) if source_key in SCRIPT_KEYS else expected_profile[source_key]
                     if not _equal(expected,v,k):
                         raise SliceError(f"Embedded profile changed {k}: wanted {expected!r}, got {v!r}")
-            if o!="original" and (metrics.object_count,metrics.filament_ids,metrics.profile,metrics.generator,metrics.geometry["mesh_signatures"])!=(base.object_count,base.filament_ids,base.profile,base.generator,base.geometry["mesh_signatures"]):
-                raise SliceError("Candidate changed object count, used filaments, effective profile, mesh/paint signature or engine")
-            elif o!="original" and (not same_dimensions(base.geometry,metrics.geometry,o) or not same_rigid_shape(base.geometry,metrics.geometry)):
-                raise SliceError("Candidate dimensions changed beyond the requested rigid rotation")
+            if o!="original":
+                ref_geometry=prepared_geometry if prepared_geometry is not None else base.geometry
+                if (metrics.object_count,metrics.filament_ids,metrics.profile,metrics.generator,metrics.geometry["mesh_signatures"])!=(base.object_count,base.filament_ids,base.profile,base.generator,base.geometry["mesh_signatures"]):
+                    raise SliceError("Candidate changed object count, used filaments, effective profile, mesh/paint signature or engine")
+                if not same_dimensions(ref_geometry,metrics.geometry,o,allow_inplane_rotation=True) or not same_rigid_shape(base.geometry,metrics.geometry):
+                    raise SliceError("Candidate dimensions changed beyond the requested rigid rotation")
         except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc: err=str(exc)
         return Candidate(o,str(target),metrics,err,round(time.monotonic()-begin,3))
     original = evaluate_orientation("original")
     candidates.append(original)
     if not original.error:
         base = original.metrics
+        if source.suffix.lower()==".3mf" and len(order)>1:
+            prepared_geometry=inspect_geometry(prepared_source,require_on_bed=False)
         candidates.extend(_evaluate_ordered(evaluate_orientation, order[1:], workers))
     if search!="orientation" and len(candidates)<budget:
         # Explore from the best measured orientation, even if it carries a
@@ -387,7 +393,8 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
                     candidate_source=Path(anchor.path)
                     if v.item_index is not None:
                         candidate_source=work/"rotated-input.3mf"
-                        rotate_project(Path(anchor.path),candidate_source,v.orientation,v.item_index)
+                        item_bounds=[obj["bounds_mm"] for obj in anchor.metrics.geometry["objects"]]
+                        rotate_project(Path(anchor.path),candidate_source,v.orientation,v.item_index,item_bounds=item_bounds)
                     args=build_command(exe,candidate_source,work,"original",None,None,None,arrange=v.arrange,overrides=v.overrides,timeout=timeout)
                     metrics=_slice_candidate(args,work,timeout,runner,exe);validate_variant(anchor.metrics,metrics,v)
                 except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc:err=str(exc)
