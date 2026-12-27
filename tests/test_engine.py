@@ -69,8 +69,41 @@ class MetricsTest(unittest.TestCase):
     def test_warning_is_not_implicit_approval(self):
         f=self.p/"sliced.3mf"; artifact(f,warnings=["bed_temperature_too_high_than_filament"])
         m=read_metrics(f); c=Candidate("original",str(f),m)
-        self.assertIsNone(select_winner([c],"time"))
+        self.assertIsNone(select_winner([c],"time",warning_policy="strict"))
+        self.assertEqual(select_winner([c],"time"),c)
         self.assertEqual(select_winner([c],"time",allow_warnings=True),c)
+        f2=self.p/"sliced2.3mf"; artifact(f2,time=80,warnings=["bed_temperature_too_high_than_filament","support_needed"])
+        c2=Candidate("x90",str(f2),read_metrics(f2))
+        self.assertEqual(select_winner([c,c2],"time"),c)
+        self.assertEqual(select_winner([c,c2],"time",warning_policy="allow"),c2)
+        self.assertEqual(select_winner([c,c2],"time",allow_warnings=True),c2)
+    def test_warning_policy_no_new_strict_allow_in_optimize(self):
+        source=self.p/"warn.3mf"; artifact(source,warnings=["W1"])
+        def runner_same(args,cwd,timeout):
+            artifact(cwd/"sliced.3mf",time=80 if cwd.name=="x90" else 100,warnings=["W1"])
+            return 0,""
+        r=optimize(source,self.p/"w-default",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_same)
+        self.assertEqual(r["warning_policy"],"no-new")
+        self.assertEqual(r["baseline_warnings"],["W1 [level 3]"])
+        self.assertEqual(r["winner"],"x90")
+        self.assertEqual(r["candidates"][1]["inherited_warnings"],["W1 [level 3]"])
+        self.assertEqual(r["candidates"][1]["warnings_added"],[])
+        def runner_new(args,cwd,timeout):
+            warns=["W1","W2"] if cwd.name=="x90" else ["W1"]
+            artifact(cwd/"sliced.3mf",time=80 if cwd.name=="x90" else 100,warnings=warns)
+            return 0,""
+        r2=optimize(source,self.p/"w-new",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_new)
+        self.assertEqual(r2["winner"],"original")
+        self.assertEqual(r2["candidates"][1]["inherited_warnings"],["W1 [level 3]"])
+        self.assertEqual(r2["candidates"][1]["warnings_added"],["W2 [level 3]"])
+        r3=optimize(source,self.p/"w-strict",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_same,warning_policy="strict")
+        self.assertIsNone(r3["winner"])
+        r4=optimize(source,self.p/"w-allow",self.p/"fake.exe",["original","x90"],objective="time",runner=runner_new,warning_policy="allow")
+        self.assertEqual(r4["winner"],"x90")
+        with self.assertRaises(ValueError):
+            optimize(source,self.p/"w-conflict",self.p/"fake.exe",["original"],allow_warnings=True,warning_policy="strict",runner=runner_same)
+        with self.assertRaises(ValueError):
+            optimize(source,self.p/"w-conflict2",self.p/"fake.exe",["original"],allow_warnings=True,warning_policy="no-new",runner=runner_same)
     def test_objectives_differ(self):
         a,b=self.p/"a.3mf",self.p/"b.3mf"; artifact(a,time=100,weight=10);artifact(b,time=80,weight=13)
         ca,cb=Candidate("original",str(a),read_metrics(a)),Candidate("x90",str(b),read_metrics(b))

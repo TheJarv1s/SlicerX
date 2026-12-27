@@ -14,10 +14,12 @@ from .doctor import locate_engine, run_doctor
 from .engine import (
     OBJECTIVES,
     ORIENTATIONS,
+    WARNING_POLICIES,
     SliceError,
     build_plan,
     diff_slices,
     inspect_source,
+    normalize_warning_policy,
     optimize,
     verify_target,
 )
@@ -38,9 +40,15 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--filament", type=Path)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument(
+        "--warning-policy",
+        choices=WARNING_POLICIES,
+        default=None,
+        help="Warning policy: no-new (default, allow baseline-inherited warnings), strict (block all), allow (allow all)",
+    )
+    parser.add_argument(
         "--allow-warnings",
         action="store_true",
-        help="Allow ranking warned slices for analysis; does not certify printability",
+        help="Compatibility alias for --warning-policy allow; does not certify printability",
     )
     parser.add_argument(
         "--search",
@@ -105,6 +113,7 @@ def _run_with_receipt(
     filament,
     args: argparse.Namespace,
     expected_plan: tuple[str, str] | None = None,
+    is_legacy_plan: bool = False,
 ) -> int:
     validate_request_id(request_id)
     _validate_workers(workers)
@@ -162,11 +171,13 @@ def _run_with_receipt(
             filament=filament,
             timeout=plan["timeout"],
             allow_warnings=plan["allow_warnings"],
+            warning_policy=plan["warning_policy"],
             search=plan["search"],
             budget=plan["budget"],
             allow_tradeoffs=plan["allow_tradeoffs"],
             workers=workers,
             _expected_plan=expected_plan,
+            _legacy_v02_plan=is_legacy_plan,
         )
         status = "complete" if report.get("winner") else "no_winner"
         store.finish(request_id, status, result_summary=compact_report(report), error=None)
@@ -180,7 +191,7 @@ def _run_with_receipt(
         raise
 
 
-def _load_plan(plan_file: Path) -> tuple[dict, dict]:
+def _load_plan(plan_file: Path) -> tuple[dict, dict, bool]:
     raw = json.loads(plan_file.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Plan file must contain a JSON object")
@@ -199,10 +210,18 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict]:
     missing = [key for key in required if key not in raw]
     if missing:
         raise ValueError(f"Plan file missing required fields: {', '.join(missing)}")
+    if "warning_policy" in raw:
+        raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
+        is_legacy = False
+    else:
+        if type(raw["allow_warnings"]) is not bool:
+            raise ValueError("Invalid ranking flags")
+        raw["warning_policy"] = "allow" if raw["allow_warnings"] else "strict"
+        is_legacy = True
     profiles = raw.get("profiles") or {}
     if not isinstance(profiles, dict):
         raise ValueError("Plan profiles must be a JSON object")
-    return raw, profiles
+    return raw, profiles, is_legacy
 
 
 def _handle_jobs(args: argparse.Namespace) -> int:
@@ -369,6 +388,7 @@ def main(argv=None):
                 filament=args.filament,
                 timeout=args.timeout,
                 allow_warnings=args.allow_warnings,
+                warning_policy=args.warning_policy,
                 search=args.search,
                 budget=args.budget,
                 allow_tradeoffs=args.allow_tradeoffs,
@@ -398,6 +418,7 @@ def main(argv=None):
                     filament=args.filament,
                     timeout=args.timeout,
                     allow_warnings=args.allow_warnings,
+                    warning_policy=args.warning_policy,
                     search=args.search,
                     budget=args.budget,
                     allow_tradeoffs=args.allow_tradeoffs,
@@ -417,6 +438,7 @@ def main(argv=None):
                     filament=args.filament,
                     timeout=args.timeout,
                     allow_warnings=args.allow_warnings,
+                    warning_policy=args.warning_policy,
                     search=args.search,
                     budget=args.budget,
                     allow_tradeoffs=args.allow_tradeoffs,
@@ -447,6 +469,7 @@ def main(argv=None):
                 budget=args.budget,
                 allow_tradeoffs=args.allow_tradeoffs,
                 workers=args.workers,
+                warning_policy=args.warning_policy,
             )
             _print(report, args)
             return 0 if report["winner"] else 3
@@ -457,7 +480,7 @@ def main(argv=None):
                 raise ValueError("--request-id is required for execute")
             validate_request_id(args.request_id)
             _validate_workers(args.workers)
-            plan, profiles = _load_plan(args.plan)
+            plan, profiles, is_legacy = _load_plan(args.plan)
             return _run_with_receipt(
                 request_id=args.request_id,
                 plan=plan,
@@ -468,6 +491,7 @@ def main(argv=None):
                 filament=profiles.get("filament"),
                 args=args,
                 expected_plan=(plan["input_sha256"], plan["params_sha256"]),
+                is_legacy_plan=is_legacy,
             )
         if args.action == "verify":
             result = verify_target(args.target, args.source)

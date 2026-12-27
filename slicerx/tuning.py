@@ -111,11 +111,11 @@ def validate_variant(base,actual,variant):
         if not same_item_dimensions(base.geometry,actual.geometry,orientations,allow_inplane_rotation=True):
             raise SliceError("Per-object rotation changed expected dimensions")
 
-def rank_candidates(candidates,objective,allow_warnings,allow_tradeoffs):
-    return select_winner(candidates,objective,allow_warnings,allow_tradeoffs)
+def rank_candidates(candidates,objective,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
+    return select_winner(candidates,objective,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
 
-def pareto(candidates,allow_warnings,allow_tradeoffs):
-    valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs)
+def pareto(candidates,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
+    valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
     return [c.orientation for c in valid if not any(
         o.metrics.seconds<=c.metrics.seconds and o.metrics.grams<=c.metrics.grams and
         (o.metrics.seconds<c.metrics.seconds or o.metrics.grams<c.metrics.grams) for o in valid if o is not c)]

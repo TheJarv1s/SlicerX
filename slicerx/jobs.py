@@ -90,11 +90,11 @@ class Jobs:
 
     def plan(self, input, orientations=None, objective="balanced", machine=None, process=None,
              filament=None, timeout=180, allow_warnings=False, search="orientation", budget=18,
-             allow_tradeoffs=False):
+             allow_tradeoffs=False, warning_policy: str | None = None):
         source, profiles = self._inputs(input, machine, process, filament)
         return engine.build_plan(source, orientations=orientations, objective=objective, **profiles,
                                  timeout=timeout, allow_warnings=allow_warnings, search=search,
-                                 budget=budget, allow_tradeoffs=allow_tradeoffs)
+                                 budget=budget, allow_tradeoffs=allow_tradeoffs, warning_policy=warning_policy)
 
     def _input_files(self, source, profiles):
         files = {"input": source}
@@ -121,7 +121,8 @@ class Jobs:
 
     def submit(self, input, orientations=None, objective="balanced", machine=None, process=None,
                filament=None, timeout=180, allow_warnings=False, search="orientation", budget=18,
-               allow_tradeoffs=False, request_id: str | None = None, workers: int = 1):
+               allow_tradeoffs=False, request_id: str | None = None, workers: int = 1,
+               warning_policy: str | None = None):
         source, profiles = self._inputs(input, machine, process, filament)
         if orientations is not None and (not isinstance(orientations, list) or not 1 <= len(orientations) <= 6
                                          or any(o not in ORIENTATIONS for o in orientations)):
@@ -132,8 +133,9 @@ class Jobs:
             raise ValueError("Invalid search options")
         if type(workers) is not int or not 1 <= workers <= 4:
             raise ValueError("Invalid worker count")
+        policy = engine.normalize_warning_policy(warning_policy, allow_warnings)
         options = dict(orientations=None if orientations is None else list(orientations), objective=objective, **profiles, timeout=timeout,
-                       allow_warnings=allow_warnings, search=search, budget=budget, allow_tradeoffs=allow_tradeoffs)
+                       allow_warnings=(policy == "allow"), warning_policy=policy, search=search, budget=budget, allow_tradeoffs=allow_tradeoffs)
         expected_digests = self._snapshot_inputs(source, profiles)
         if request_id is not None:
             validate_request_id(request_id)

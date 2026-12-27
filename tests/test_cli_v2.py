@@ -384,3 +384,116 @@ class CliV2Test(unittest.TestCase):
         code, diff_toon = _run_cli(["diff", str(a), str(b)])
         self.assertEqual(code, 0)
         self.assertIn("seconds: -20", diff_toon)
+
+    def test_warning_policy_cli_conflicts_receipt_and_legacy_plan(self):
+        source = self.root / "warn-src.3mf"
+        artifact(source, warnings=["W1"])
+
+        # Conflicting --allow-warnings with explicit --warning-policy strict or no-new -> exit 2
+        for policy in ("strict", "no-new"):
+            code, out = _run_cli([
+                "plan", str(source),
+                "--allow-warnings",
+                "--warning-policy", policy,
+                "--format", "json",
+            ])
+            self.assertEqual(code, 2)
+            self.assertIn("Conflicting", json.loads(out)["error"])
+
+        # Default plan is no-new; --allow-warnings alone normalizes to allow
+        plan_default = self.root / "plan-default.json"
+        code, out = _run_cli(["plan", str(source), "--orientations", "original", "--save-plan", str(plan_default), "--format", "json"])
+        self.assertEqual(code, 0)
+        pd = json.loads(out)
+        self.assertEqual(pd["warning_policy"], "no-new")
+        self.assertFalse(pd["allow_warnings"])
+
+        plan_strict = self.root / "plan-strict.json"
+        code, out = _run_cli([
+            "plan", str(source), "--orientations", "original",
+            "--warning-policy", "strict", "--save-plan", str(plan_strict), "--format", "json",
+        ])
+        self.assertEqual(code, 0)
+        ps = json.loads(out)
+        self.assertEqual(ps["warning_policy"], "strict")
+        self.assertNotEqual(pd["params_sha256"], ps["params_sha256"])
+
+        plan_allow_flag = self.root / "plan-allow-flag.json"
+        code, out = _run_cli([
+            "plan", str(source), "--orientations", "original",
+            "--allow-warnings", "--save-plan", str(plan_allow_flag), "--format", "json",
+        ])
+        self.assertEqual(code, 0)
+        paf = json.loads(out)
+        self.assertEqual(paf["warning_policy"], "allow")
+        self.assertTrue(paf["allow_warnings"])
+
+        def same_warn_runner(args, work, timeout):
+            artifact(work / "sliced.3mf", warnings=["W1"])
+            return 0, ""
+
+        def wrapped_optimize(*args, **kwargs):
+            kwargs.setdefault("runner", same_warn_runner)
+            return engine_optimize(*args, **kwargs)
+
+        with patch("slicerx.cli.locate_engine", return_value=Path("fake-orca")), \
+             patch("slicerx.cli.optimize", side_effect=wrapped_optimize):
+            # Default no-new accepts baseline warning -> exit 0
+            code, out_ok = _run_cli([
+                "execute", "--plan", str(plan_default), "--out", str(self.root / "run-wp-ok"),
+                "--confirm", "--request-id", "wp.req.01", "--format", "json",
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out_ok)["winner"], "original")
+
+            # Receipt conflict when warning_policy changes under same request-id -> exit 2
+            code, out_conf = _run_cli([
+                "execute", "--plan", str(plan_strict), "--out", str(self.root / "run-wp-conf"),
+                "--confirm", "--request-id", "wp.req.01", "--format", "json",
+            ])
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(out_conf)["status"], "error")
+
+            # Strict rejects baseline warning -> exit 3 (no_winner)
+            code, out_strict = _run_cli([
+                "execute", "--plan", str(plan_strict), "--out", str(self.root / "run-wp-strict"),
+                "--confirm", "--request-id", "wp.req.strict", "--format", "json",
+            ])
+            self.assertEqual(code, 3)
+            self.assertIsNone(json.loads(out_strict)["winner"])
+
+            # Legacy v0.2 plan (no warning_policy field) with allow_warnings=false -> strict (exit 3)
+            import hashlib
+            legacy_params = {
+                "stage1_orientations": ["original"], "search": "orientation", "budget": 18,
+                "objective": "balanced", "timeout": 180, "allow_warnings": False, "allow_tradeoffs": False,
+            }
+            legacy_digest = hashlib.sha256(json.dumps({**legacy_params, "profiles": {}}, sort_keys=True).encode()).hexdigest()
+            legacy_plan = {
+                **legacy_params, "input": str(source.resolve()), "input_sha256": pd["input_sha256"],
+                "params_sha256": legacy_digest, "max_slices": 1, "profiles": {},
+            }
+            legacy_file = self.root / "plan-legacy-false.json"
+            legacy_file.write_text(json.dumps(legacy_plan), encoding="utf-8")
+            code, out_leg = _run_cli([
+                "execute", "--plan", str(legacy_file), "--out", str(self.root / "run-wp-legacy"),
+                "--confirm", "--request-id", "wp.req.legacy", "--format", "json",
+            ])
+            self.assertEqual(code, 3)
+            self.assertIsNone(json.loads(out_leg)["winner"])
+
+            # Legacy v0.2 plan with allow_warnings=true -> allow (exit 0)
+            legacy_params_true = {**legacy_params, "allow_warnings": True}
+            legacy_digest_true = hashlib.sha256(json.dumps({**legacy_params_true, "profiles": {}}, sort_keys=True).encode()).hexdigest()
+            legacy_plan_true = {
+                **legacy_params_true, "input": str(source.resolve()), "input_sha256": pd["input_sha256"],
+                "params_sha256": legacy_digest_true, "max_slices": 1, "profiles": {},
+            }
+            legacy_file_true = self.root / "plan-legacy-true.json"
+            legacy_file_true.write_text(json.dumps(legacy_plan_true), encoding="utf-8")
+            code, out_leg_t = _run_cli([
+                "execute", "--plan", str(legacy_file_true), "--out", str(self.root / "run-wp-legacy-t"),
+                "--confirm", "--request-id", "wp.req.legacyt", "--format", "json",
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out_leg_t)["winner"], "original")

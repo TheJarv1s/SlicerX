@@ -45,7 +45,10 @@ class VariantTests(unittest.TestCase):
         b=Candidate('fast','b',m(seconds=10,grams=2))
         object.__setattr__(a.metrics,'warnings',('bed_temperature_too_high_than_filament [level 3]',))
         object.__setattr__(b.metrics,'warnings',('support_needed [level 2]',))
-        self.assertEqual(rank_candidates([a,b],'balanced',True,True),a)
+        self.assertEqual(rank_candidates([a,b],'balanced',False,True,warning_policy='no-new'),a)
+        self.assertIsNone(rank_candidates([a,b],'balanced',False,True,warning_policy='strict'))
+        self.assertEqual(rank_candidates([a,b],'balanced',True,True),b)
+        self.assertEqual(rank_candidates([a,b],'balanced',False,True,warning_policy='allow'),b)
     def test_multi_object_plan_contains_per_object_rotations(self):
         base=m();object.__setattr__(base,'object_count',2)
         plan=plan_variants(base,'layout',8)

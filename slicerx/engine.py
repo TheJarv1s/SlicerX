@@ -25,7 +25,37 @@ ORIENTATIONS = {
 MAX_METADATA = 24 * 1024 * 1024
 MAX_INPUT = 512 * 1024 * 1024
 OBJECTIVES = {"balanced", "time", "material", "waste"}
+WARNING_POLICIES = ("no-new", "strict", "allow")
+DEFAULT_WARNING_POLICY = "no-new"
 SCRIPT_KEYS = ("before_layer_change_gcode","layer_change_gcode","machine_start_gcode","machine_end_gcode","change_filament_gcode")
+
+
+def normalize_warning_policy(warning_policy: str | None = None, allow_warnings: bool = False) -> str:
+    if type(allow_warnings) is not bool:
+        raise ValueError("Invalid ranking flags")
+    if warning_policy is not None:
+        if not isinstance(warning_policy, str) or warning_policy not in WARNING_POLICIES:
+            raise ValueError(f"Invalid warning policy: {warning_policy!r}")
+        if allow_warnings and warning_policy != "allow":
+            raise ValueError(
+                f"Conflicting options: --allow-warnings cannot be combined with --warning-policy {warning_policy}"
+            )
+        return warning_policy
+    return "allow" if allow_warnings else DEFAULT_WARNING_POLICY
+
+
+def _normalize_warning(warning: str) -> str:
+    return " ".join(str(warning).strip().split())
+
+
+def _warning_set(warnings) -> set[str]:
+    return {_normalize_warning(w) for w in (warnings or ()) if str(w).strip()}
+
+
+def classify_warnings(baseline_warnings, candidate_warnings) -> tuple[list[str], list[str]]:
+    base_set = _warning_set(baseline_warnings)
+    cand_set = _warning_set(candidate_warnings)
+    return sorted(cand_set & base_set), sorted(cand_set - base_set)
 
 def _script_digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest() if isinstance(value,str) else None
@@ -137,15 +167,23 @@ def read_metrics(path: Path) -> Metrics:
     except (OSError,ValueError,TypeError,KeyError,AttributeError,zipfile.BadZipFile,ET.ParseError,RuntimeError) as exc:
         raise SliceError(f"Invalid slice artifact: {exc}") from exc
 
-def eligible_candidates(candidates,allow_warnings=False,allow_tradeoffs=False):
+def eligible_candidates(candidates,allow_warnings=False,allow_tradeoffs=False,*,warning_policy=None):
+    policy = normalize_warning_policy(warning_policy, allow_warnings)
     base=next((c.metrics for c in candidates if c.orientation=="original" and c.metrics and not c.error),None)
     if base is None:return []
-    permitted=set(base.warnings) if allow_warnings else set()
-    return [c for c in candidates if c.metrics and not c.error and set(c.metrics.warnings).issubset(permitted) and (allow_tradeoffs or not c.review_required)]
+    base_warnings = _warning_set(base.warnings)
+    def allowed(metrics):
+        cand_warnings = _warning_set(metrics.warnings)
+        if policy == "strict":
+            return not cand_warnings
+        if policy == "no-new":
+            return not (cand_warnings - base_warnings)
+        return True
+    return [c for c in candidates if c.metrics and not c.error and allowed(c.metrics) and (allow_tradeoffs or not c.review_required)]
 
-def select_winner(candidates, objective="balanced", allow_warnings=False, allow_tradeoffs=False):
+def select_winner(candidates, objective="balanced", allow_warnings=False, allow_tradeoffs=False, *, warning_policy=None):
     if objective not in OBJECTIVES: raise ValueError(f"Unknown objective: {objective}")
-    valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs)
+    valid=eligible_candidates(candidates,allow_warnings,allow_tradeoffs,warning_policy=warning_policy)
     if not valid: return None
     base=next((c.metrics for c in candidates if c.orientation=="original" and c.metrics and not c.error),None)
     if base is None: return None  # do not promise improvement without a baseline
@@ -258,22 +296,38 @@ def _validate_input(source):
 
 def _save_report(directory, report):
     (directory/"report.json").write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding="utf-8")
+    warning_policy = report.get("warning_policy", DEFAULT_WARNING_POLICY)
     rows=["# SlicerX offline comparison","","Estimates from actual OrcaSlicer slicing, not measured print results.",
-          f"Objective: {report['objective']}; selected: {report['winner'] or 'none'}", "",
-          "| Orientation | Time (s) | Filament (g) | AMS flush (g) | Prime tower (g) | Supports (g) | Changes | Status |",
-          "|---|---:|---:|---:|---:|---:|---:|---|"]
+          f"Objective: {report['objective']}; warning policy: {warning_policy}; selected: {report['winner'] or 'none'}"]
+    if report.get("baseline_warnings"):
+        rows.append("Baseline warnings: " + "; ".join(report["baseline_warnings"]))
+    rows += ["",
+             "| Orientation | Time (s) | Filament (g) | AMS flush (g) | Prime tower (g) | Supports (g) | Changes | Status |",
+             "|---|---:|---:|---:|---:|---:|---:|---|"]
     for c in report["candidates"]:
         m=c["metrics"]
         if not m: rows.append(f"| {c['orientation']} | — | — | — | — | — | — | {str(c['error']).replace('|','/')} |")
         else:
-            status=c["error"] or "; ".join(m["warnings"]) or "sliced"
+            if c["error"]:
+                status = c["error"]
+            else:
+                parts = []
+                if c.get("warnings_added"):
+                    parts.append("new_warn: " + "; ".join(c["warnings_added"]))
+                if c.get("inherited_warnings"):
+                    parts.append("inherited_warn: " + "; ".join(c["inherited_warnings"]))
+                if parts:
+                    status = "; ".join(parts)
+                else:
+                    status = "; ".join(m["warnings"]) or "sliced"
             if c.get("review_required"):status+="; REVIEW: "+str(c.get("overrides") or "settings/layout tradeoff")
             rows.append(f"| {c['orientation']} | {m['seconds']:.1f} | {m['grams']:.3f} | {m['flush_grams']:.3f} | {m['tower_grams']:.3f} | {m['support_grams']:.3f} | {m['changes']} | {status.replace('|','/')} |")
     rows.append("\nInput unchanged. Orientation may change strength/surface quality; inspect the result in Orca before printing. Warnings are never silently discarded. Settings marked REVIEW need explicit approval to rank. Pareto options: "+", ".join(report.get("pareto",[]))+".")
     (directory/"report.md").write_text("\n".join(rows)+"\n",encoding="utf-8")
 
-def build_plan(source, orientations=None, objective="balanced", machine=None, process=None, filament=None,
-               timeout=180, allow_warnings=False, search="orientation", budget=18, allow_tradeoffs=False) -> dict:
+def _build_plan_internal(source, orientations=None, objective="balanced", machine=None, process=None, filament=None,
+                         timeout=180, allow_warnings=False, search="orientation", budget=18, allow_tradeoffs=False,
+                         warning_policy=None) -> tuple[dict, str]:
     from .tuning import SEARCH_MODES
     source = Path(source).resolve()
     _validate_input(source)
@@ -287,6 +341,8 @@ def build_plan(source, orientations=None, objective="balanced", machine=None, pr
         raise ValueError("Timeout must be 1..1800 seconds")
     if type(allow_warnings) is not bool or type(allow_tradeoffs) is not bool:
         raise ValueError("Invalid ranking flags")
+    policy = normalize_warning_policy(warning_policy, allow_warnings)
+    effective_allow = policy == "allow"
     if orientations is not None and (not isinstance(orientations, (list, tuple))
                                     or any(not isinstance(o, str) or o not in ORIENTATIONS for o in orientations)):
         raise ValueError("Invalid orientations")
@@ -304,11 +360,24 @@ def build_plan(source, orientations=None, objective="balanced", machine=None, pr
             validate_offline_config(json.loads(data.decode("utf-8-sig")))
             profiles[label] = hashlib.sha256(data).hexdigest()
     elif any((machine,process,filament)): raise ValueError("Do not override embedded project profiles")
-    params = {"stage1_orientations": order, "search": search, "budget": budget, "objective": objective,
-              "timeout": timeout, "allow_warnings": allow_warnings, "allow_tradeoffs": allow_tradeoffs}
+    legacy_params = {"stage1_orientations": order, "search": search, "budget": budget, "objective": objective,
+                     "timeout": timeout, "allow_warnings": effective_allow, "allow_tradeoffs": allow_tradeoffs}
+    params = {**legacy_params, "warning_policy": policy}
+    legacy_digest = hashlib.sha256(json.dumps({**legacy_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest()
     digest = hashlib.sha256(json.dumps({**params, "profiles": profiles}, sort_keys=True).encode()).hexdigest()
-    return {**params, "input": str(source), "input_sha256": _hash(source), "params_sha256": digest,
+    plan = {**params, "input": str(source), "input_sha256": _hash(source), "params_sha256": digest,
             "max_slices": len(order) if search == "orientation" else budget}
+    return plan, legacy_digest
+
+
+def build_plan(source, orientations=None, objective="balanced", machine=None, process=None, filament=None,
+               timeout=180, allow_warnings=False, search="orientation", budget=18, allow_tradeoffs=False,
+               warning_policy=None) -> dict:
+    plan, _ = _build_plan_internal(
+        source, orientations, objective, machine, process, filament,
+        timeout, allow_warnings, search, budget, allow_tradeoffs, warning_policy,
+    )
+    return plan
 
 
 def _evaluate_ordered(evaluate, items, workers):
@@ -319,15 +388,21 @@ def _evaluate_ordered(evaluate, items, workers):
 
 
 def optimize(source,output,exe,orientations=None,objective="balanced",machine=None,process=None,filament=None,
-             timeout=180,allow_warnings=False,runner:Callable=run_slicer,search="orientation",budget=18,allow_tradeoffs=False,workers: int=1,*,_expected_plan=None):
+             timeout=180,allow_warnings=False,runner:Callable=run_slicer,search="orientation",budget=18,allow_tradeoffs=False,workers: int=1,
+             warning_policy: str | None=None,*,_expected_plan=None,_legacy_v02_plan: bool=False):
     source,output,exe=map(lambda x:Path(x).resolve(),(source,output,exe))
     from .tuning import plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
     if type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("Workers must be an integer from 1 to 4")
+    policy = normalize_warning_policy(warning_policy, allow_warnings)
+    effective_allow = policy == "allow"
     def checked_plan():
-        plan = build_plan(source, orientations, objective, machine, process, filament, timeout,
-                          allow_warnings, search, budget, allow_tradeoffs)
-        if _expected_plan is not None and (plan["input_sha256"], plan["params_sha256"]) != _expected_plan:
+        plan, legacy_digest = _build_plan_internal(
+            source, orientations, objective, machine, process, filament, timeout,
+            allow_warnings, search, budget, allow_tradeoffs, warning_policy,
+        )
+        expected_digest = legacy_digest if _legacy_v02_plan else plan["params_sha256"]
+        if _expected_plan is not None and (plan["input_sha256"], expected_digest) != _expected_plan:
             raise SliceError("Input or optimization parameters differ from the submitted plan")
         return plan
 
@@ -382,8 +457,8 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
         candidates.extend(_evaluate_ordered(evaluate_orientation, order[1:], workers))
     if search!="orientation" and len(candidates)<budget:
         # Explore from the best measured orientation, even if it carries a
-        # warning (warning policy still controls the final recommendation).
-        anchor=rank_candidates(candidates,objective,True,True)
+        # baseline warning (warning policy still controls the final recommendation).
+        anchor=rank_candidates(candidates,objective,False,True,warning_policy="allow" if policy=="allow" else "no-new")
         if anchor and anchor.metrics:
             from .tuning import Variant
             def evaluate(v):
@@ -420,21 +495,33 @@ def optimize(source,output,exe,orientations=None,objective="balanced",machine=No
         checked_plan()
     elif _hash(source)!=before:
         raise SliceError("Input was modified during comparison; refusing to publish a winner")
-    winner=select_winner(candidates,objective,allow_warnings,allow_tradeoffs)
+    winner=select_winner(candidates,objective,effective_allow,allow_tradeoffs,warning_policy=policy)
     if winner:
         shutil.copyfile(winner.path,output/"best.3mf")
         # A separate editable project avoids the standalone G-code viewer and
         # forces a fresh GUI slice. The analytical winner retains its statistics.
         write_project(Path(winner.path),output/"best-project.3mf",project_config(Path(winner.path)),strip_slice=True)
     baseline_profile = base.profile if base else {}
-    report={"schema":3,"baseline_profile":baseline_profile,"unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),"objective":objective,
-            "allow_warnings":allow_warnings,"allow_tradeoffs":allow_tradeoffs,"search":search,"budget":budget,"pareto":pareto(candidates,allow_warnings,allow_tradeoffs),"winner":winner.orientation if winner else None,
+    baseline_warnings = sorted(_warning_set(base.warnings)) if base else []
+    report_candidates = []
+    for c in candidates:
+        inherited, added = classify_warnings(base.warnings, c.metrics.warnings) if c.metrics and base else ([], [])
+        report_candidates.append({
+            **asdict(c),
+            "profile_diff": _profile_diff(baseline_profile, c.metrics.profile) if c.metrics and base else {},
+            "geometry_verified": c.metrics is not None and not c.error,
+            "inherited_warnings": inherited,
+            "warnings_added": added,
+        })
+    report={"schema":3,"baseline_profile":baseline_profile,"baseline_warnings":baseline_warnings,
+            "unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),"objective":objective,
+            "warning_policy":policy,"allow_warnings":effective_allow,"allow_tradeoffs":allow_tradeoffs,"search":search,"budget":budget,
+            "pareto":pareto(candidates,effective_allow,allow_tradeoffs,warning_policy=policy),"winner":winner.orientation if winner else None,
             "best_3mf":str(output/"best.3mf") if winner else None,
             "best_project_3mf":str(output/"best-project.3mf") if winner else None,
             "estimate_scope":"OrcaSlicer CLI estimate; match the installed GUI printer vendor before comparing times; not a measured print",
             "project_compatibility":{"input_reset_added":input_reset,"resliced_candidates":[c.orientation for c in candidates if (output/c.orientation/"compatibility").is_dir()]},
-            "candidates":[{**asdict(c), "profile_diff": _profile_diff(baseline_profile,c.metrics.profile) if c.metrics and base else {},
-                           "geometry_verified": c.metrics is not None and not c.error} for c in candidates]}
+            "candidates":report_candidates}
     if base:
         source_count=binary_stl_triangle_count(source)
         report["source_triangles"]=source_count
@@ -549,7 +636,8 @@ def diff_slices(baseline: Path, candidate: Path) -> dict:
     a, b = read_metrics(Path(baseline)), read_metrics(Path(candidate))
     keys = ("seconds", "grams", "model_grams", "support_grams", "flush_grams",
             "tower_grams", "waste_grams", "changes")
+    base_w, cand_w = _warning_set(a.warnings), _warning_set(b.warnings)
     return {"deltas": {key: getattr(b, key) - getattr(a, key) for key in keys},
-            "warnings_added": sorted(set(b.warnings) - set(a.warnings)),
-            "warnings_removed": sorted(set(a.warnings) - set(b.warnings)),
+            "warnings_added": sorted(cand_w - base_w),
+            "warnings_removed": sorted(base_w - cand_w),
             "profile_diff": _profile_diff(a.profile, b.profile)}

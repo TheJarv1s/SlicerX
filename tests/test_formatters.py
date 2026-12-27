@@ -145,3 +145,43 @@ class FormattersTest(unittest.TestCase):
         toon = render_output(report, fmt="toon", full=False)
         self.assertIn("replayed: true", toon)
         self.assertIn("request_id: live-req-01", toon)
+
+    def test_warning_policy_and_inherited_vs_new_warnings(self):
+        report = {
+            **_sample_report(),
+            "warning_policy": "no-new",
+            "baseline_warnings": ["W1 [level 3]"],
+            "candidates": [
+                {
+                    "orientation": "original",
+                    "group": "orientation",
+                    "metrics": _sample_metrics(140.0, 19.0, warnings=("W1 [level 3]",)),
+                    "inherited_warnings": ["W1 [level 3]"],
+                    "warnings_added": [],
+                    "profile_diff": {},
+                    "review_required": False,
+                    "error": None,
+                },
+                {
+                    "orientation": "x90",
+                    "group": "orientation",
+                    "metrics": _sample_metrics(120.5, 18.25, warnings=("W1 [level 3]", "W2 [level 2]")),
+                    "inherited_warnings": ["W1 [level 3]"],
+                    "warnings_added": ["W2 [level 2]"],
+                    "profile_diff": {},
+                    "review_required": False,
+                    "error": None,
+                },
+            ],
+        }
+        comp = compact_report(report)
+        self.assertEqual(comp["warning_policy"], "no-new")
+        self.assertEqual(comp["baseline_warnings"], ["W1 [level 3]"])
+        self.assertEqual(comp["candidates"][0]["inherited_warnings"], ["W1 [level 3]"])
+        self.assertEqual(comp["candidates"][0]["warnings_added"], [])
+        self.assertEqual(comp["candidates"][1]["warnings_added"], ["W2 [level 2]"])
+        toon = render_output(report, fmt="toon", full=False)
+        self.assertIn("warning_policy: no-new", toon)
+        self.assertIn("baseline_warnings: W1 [level 3]", toon)
+        self.assertIn("inherited_warn: W1 [level 3]", toon)
+        self.assertIn("new_warn: W2 [level 2]", toon)

@@ -192,6 +192,36 @@ class AdaptersTest(unittest.TestCase):
                         status, dif = self._http(port, "POST", "/diff", {"baseline": "part.3mf", "candidate": "part.3mf"})
                         self.assertEqual(status, 200)
                         self.assertEqual(dif["deltas"]["seconds"], 0)
+                    # POST /plan accepts warning_policy and rejects conflicting allow_warnings
+                    status, plan_strict = self._http(port, "POST", "/plan", {
+                        "input": "part.stl",
+                        "machine": "machine.json",
+                        "process": "process.json",
+                        "filament": "filament.json",
+                        "orientations": ["original"],
+                        "warning_policy": "strict",
+                    })
+                    self.assertEqual(status, 200)
+                    self.assertEqual(plan_strict["warning_policy"], "strict")
+                    status, _ = self._http(port, "POST", "/plan", {
+                        "input": "part.stl",
+                        "machine": "machine.json",
+                        "process": "process.json",
+                        "filament": "filament.json",
+                        "orientations": ["original"],
+                        "warning_policy": "strict",
+                        "allow_warnings": True,
+                    })
+                    self.assertEqual(status, 400)
+                    # ReceiptConflictError when warning_policy changes under same Idempotency-Key -> 409
+                    status, _ = self._http(
+                        port,
+                        "POST",
+                        "/jobs",
+                        {**submit_body, "warning_policy": "strict"},
+                        headers={"Idempotency-Key": "idem.1"},
+                    )
+                    self.assertEqual(status, 409)
                     # OutcomeUnknownError -> 409
                     with patch.object(jobs, "submit", side_effect=OutcomeUnknownError("uncertain outcome")):
                         status, err = self._http(port, "POST", "/jobs", submit_body, headers={"Idempotency-Key": "idem.unk"})
@@ -231,8 +261,20 @@ class AdaptersTest(unittest.TestCase):
                 machine="machine.json",
                 process="process.json",
                 filament="filament.json",
+                warning_policy="strict",
             )
             self.assertEqual(plan["stage1_orientations"], ["original"])
+            self.assertEqual(plan["warning_policy"], "strict")
+            with patch.object(jobs, "submit", return_value={"job_id": "b" * 32, "status": "queued"}) as mock_submit:
+                tools["slicerx_submit"](
+                    "part.stl",
+                    orientations=["original"],
+                    machine="machine.json",
+                    process="process.json",
+                    filament="filament.json",
+                    warning_policy="allow",
+                )
+                self.assertEqual(mock_submit.call_args.kwargs["warning_policy"], "allow")
             with patch.object(jobs, "verify", return_value={"ok": True}):
                 self.assertTrue(tools["slicerx_verify"]("part.3mf")["ok"])
             with patch.object(jobs, "diff", return_value={"deltas": {}}):

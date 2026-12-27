@@ -104,6 +104,8 @@ def _compact_candidate(candidate: dict) -> dict:
         entry["warnings"] = list(m["warnings"] or [])
     else:
         entry["warnings"] = list(candidate.get("warnings") or [])
+    entry["inherited_warnings"] = list(candidate.get("inherited_warnings") or [])
+    entry["warnings_added"] = list(candidate.get("warnings_added") or [])
     return entry
 
 
@@ -146,6 +148,10 @@ def compact_report(report: dict) -> dict:
         "unverified": list(report.get("unverified") or []),
         "candidates": [_compact_candidate(c) for c in (report.get("candidates") or []) if isinstance(c, dict)],
     }
+    if "warning_policy" in report:
+        out["warning_policy"] = report["warning_policy"]
+    if "baseline_warnings" in report:
+        out["baseline_warnings"] = list(report["baseline_warnings"] or [])
     for meta_key in ("request_id", "replayed"):
         if meta_key in report:
             out[meta_key] = report[meta_key]
@@ -241,9 +247,12 @@ def _render_block(lines: list[str], key: str, value, indent: str = "") -> None:
 
 
 def _render_report_toon(lines: list[str], report: dict) -> None:
-    for key in ("status", "winner"):
+    for key in ("status", "winner", "warning_policy"):
         if key in report:
             lines.append(f"{key}: {_scalar(report[key])}")
+    baseline_warnings = report.get("baseline_warnings")
+    if isinstance(baseline_warnings, list) and baseline_warnings:
+        lines.append(f"baseline_warnings: {'; '.join(str(w) for w in baseline_warnings)}")
     saved = report.get("saved")
     if isinstance(saved, dict) and saved:
         parts = [f"{k}={_scalar(v)}" for k, v in saved.items()]
@@ -279,8 +288,17 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
             changes = "-" if m.get("changes") is None else str(m["changes"])
             review = "yes" if c.get("review_required") else "no"
             warnings = c.get("warnings") if "warnings" in c else (m.get("warnings") if isinstance(m, dict) else [])
+            inherited = c.get("inherited_warnings") or []
+            added = c.get("warnings_added") or []
             if c.get("error"):
                 status = str(c["error"])
+            elif added or inherited:
+                parts = []
+                if added:
+                    parts.append("new_warn: " + "; ".join(str(w) for w in added))
+                if inherited:
+                    parts.append("inherited_warn: " + "; ".join(str(w) for w in inherited))
+                status = "; ".join(parts)
             elif warnings:
                 status = "warn: " + "; ".join(str(w) for w in warnings)
             else:
@@ -304,7 +322,7 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         for item in unverified:
             lines.append(f"  - {item}")
 
-    handled = {"status", "winner", "saved", "pareto", "artifacts", "candidates", "unverified", "error"}
+    handled = {"status", "winner", "warning_policy", "baseline_warnings", "saved", "pareto", "artifacts", "candidates", "unverified", "error"}
     for key, value in report.items():
         if key not in handled:
             _render_block(lines, key, value)
