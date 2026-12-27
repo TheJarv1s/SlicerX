@@ -106,6 +106,7 @@ class Jobs:
         no_supports: bool = False,
         max_time: float | None = None,
         max_waste: float | None = None,
+        allow_adhesion_risk: bool = False,
     ):
         source, profiles = self._inputs(input, machine, process, filament)
         return engine.build_plan(
@@ -113,6 +114,7 @@ class Jobs:
             timeout=timeout, allow_warnings=allow_warnings, search=search,
             budget=budget, allow_tradeoffs=allow_tradeoffs, warning_policy=warning_policy,
             lock_z=lock_z, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
         )
 
     def _input_files(self, source, profiles):
@@ -158,6 +160,7 @@ class Jobs:
         no_supports: bool = False,
         max_time: float | None = None,
         max_waste: float | None = None,
+        allow_adhesion_risk: bool = False,
     ):
         source, profiles = self._inputs(input, machine, process, filament)
         if orientations is not None and (not isinstance(orientations, list) or not 1 <= len(orientations) <= 6
@@ -167,6 +170,8 @@ class Jobs:
             raise ValueError("Invalid optimization options")
         if search not in SEARCH_MODES or type(budget) is not int or not 1 <= budget <= 32 or type(allow_tradeoffs) is not bool:
             raise ValueError("Invalid search options")
+        if type(allow_adhesion_risk) is not bool:
+            raise ValueError("Invalid ranking flags")
         if type(workers) is not int or not 1 <= workers <= 4:
             raise ValueError("Invalid worker count")
         policy = engine.normalize_warning_policy(warning_policy, allow_warnings)
@@ -188,6 +193,7 @@ class Jobs:
             no_supports=no_supports,
             max_time=max_time,
             max_waste=max_waste,
+            allow_adhesion_risk=allow_adhesion_risk,
         )
         expected_digests = self._snapshot_inputs(source, profiles)
         if request_id is not None:

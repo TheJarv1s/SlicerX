@@ -72,6 +72,8 @@ def compact_metrics(metrics: dict) -> dict:
                 has_int = True
         if has_int:
             out["triangles"] = total
+    if isinstance(metrics.get("first_layer"), dict):
+        out["first_layer"] = metrics["first_layer"]
     if "error" in metrics and metrics["error"] is not None:
         out["error"] = metrics["error"]
     return out
@@ -107,6 +109,17 @@ def _compact_candidate(candidate: dict) -> dict:
     entry["inherited_warnings"] = list(candidate.get("inherited_warnings") or [])
     entry["warnings_added"] = list(candidate.get("warnings_added") or [])
     entry["constraint_violations"] = list(candidate.get("constraint_violations") or [])
+    fl = candidate.get("first_layer")
+    if fl is None and isinstance(m, dict):
+        fl = m.get("first_layer")
+    if isinstance(fl, dict):
+        entry["first_layer"] = fl
+    if "adhesion_risk" in candidate and candidate["adhesion_risk"] is not None:
+        entry["adhesion_risk"] = candidate["adhesion_risk"]
+    if candidate.get("adhesion_reasons"):
+        entry["adhesion_reasons"] = list(candidate["adhesion_reasons"])
+    if candidate.get("adhesion_blocked"):
+        entry["adhesion_blocked"] = True
     return entry
 
 
@@ -165,6 +178,9 @@ def compact_report(report: dict) -> dict:
                 "sliced_3mf",
                 "vs_baseline",
                 "vs_winner",
+                "adhesion_risk",
+                "adhesion_reasons",
+                "adhesion_blocked",
             )
             if k in alt and alt[k] is not None
         }
@@ -174,7 +190,7 @@ def compact_report(report: dict) -> dict:
         out["warning_policy"] = report["warning_policy"]
     if "objective" in report:
         out["objective"] = report["objective"]
-    for c_key in ("lock_z", "no_supports", "max_time", "max_waste"):
+    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk"):
         if c_key in report:
             out[c_key] = report[c_key]
     if isinstance(report.get("orientation_ranking"), dict):
@@ -318,6 +334,8 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         active_constraints.append(f"max_waste={_scalar(report['max_waste'])}g")
     if active_constraints:
         lines.append(f"constraints: {', '.join(active_constraints)}")
+    if report.get("allow_adhesion_risk"):
+        lines.append("allow_adhesion_risk: true")
     baseline_warnings = report.get("baseline_warnings")
     if isinstance(baseline_warnings, list) and baseline_warnings:
         lines.append(f"baseline_warnings: {'; '.join(str(w) for w in baseline_warnings)}")
@@ -342,6 +360,8 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         diff_str = _format_profile_diff(alt.get("profile_diff") or {})
         if diff_str:
             segments.append(f"diff: {diff_str}")
+        if alt.get("adhesion_risk") in ("medium", "high"):
+            segments.append(f"adhesion: {alt['adhesion_risk']}")
         segments.append(f"export: slicerx export-candidate <run_dir> {alt_name}")
         lines.append("review_alternative: " + " | ".join(segments))
     artifacts = report.get("artifacts")
@@ -391,6 +411,12 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
             if violations:
                 v_text = "violation: " + "; ".join(str(v) for v in violations)
                 status = v_text if status == "ok" else f"{status}; {v_text}"
+            if c.get("adhesion_blocked"):
+                a_text = f"adhesion_blocked: {c.get('adhesion_risk') or 'high'}"
+                status = a_text if status == "ok" else f"{status}; {a_text}"
+            elif c.get("adhesion_risk") in ("medium", "high"):
+                a_text = f"adhesion: {c['adhesion_risk']}"
+                status = a_text if status == "ok" else f"{status}; {a_text}"
             row = ",".join([
                 _cell(name),
                 _cell(group),
@@ -416,7 +442,7 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
     handled = {
         "status", "winner", "objective", "warning_policy", "baseline_warnings", "saved", "pareto",
         "review_alternative", "artifacts", "candidates", "unverified", "error",
-        "lock_z", "no_supports", "max_time", "max_waste", "orientation_ranking",
+        "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "orientation_ranking",
     }
     for key, value in report.items():
         if key not in handled:

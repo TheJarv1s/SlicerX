@@ -12,6 +12,8 @@ ALLOWED_OVERRIDES={
     "sparse_infill_pattern":{"gyroid","rectilinear"},
     "flush_into_infill":{"1"},
     "layer_height":{"0.24"},
+    "brim_type":{"outer_only"},
+    "brim_width":{"5"},
 }
 @dataclass(frozen=True)
 class Variant:
@@ -112,6 +114,21 @@ def validate_variant(base,actual,variant):
         if not same_item_dimensions(base.geometry,actual.geometry,orientations,allow_inplane_rotation=True):
             raise SliceError("Per-object rotation changed expected dimensions")
 
+def adhesion_brim_variant(base) -> Variant | None:
+    """Return the automatic adhesion-brim rescue variant when applicable."""
+    fl = getattr(base, "first_layer", None)
+    if not isinstance(fl, dict) or fl.get("has_brim"):
+        return None
+    p = base.profile or {}
+    if str(p.get("brim_type")) == "outer_only" and _equal(p.get("brim_width"), "5"):
+        return None
+    return Variant(
+        "adhesion-brim",
+        "adhesion",
+        overrides={"brim_type": "outer_only", "brim_width": "5"},
+        review_required=True,
+    )
+
 def rank_candidates(
     candidates,
     objective,
@@ -122,10 +139,12 @@ def rank_candidates(
     no_supports: bool = False,
     max_time: float | None = None,
     max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
 ):
     return select_winner(
         candidates, objective, allow_warnings, allow_tradeoffs,
         warning_policy=warning_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
     )
 
 def pareto(
@@ -137,10 +156,12 @@ def pareto(
     no_supports: bool = False,
     max_time: float | None = None,
     max_waste: float | None = None,
+    allow_adhesion_risk: bool = False,
 ):
     valid = eligible_candidates(
         candidates, allow_warnings, allow_tradeoffs,
         warning_policy=warning_policy, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
+        allow_adhesion_risk=allow_adhesion_risk,
     )
     return [c.orientation for c in valid if not any(
         o.metrics.seconds<=c.metrics.seconds and o.metrics.grams<=c.metrics.grams and

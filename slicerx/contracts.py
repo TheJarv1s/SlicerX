@@ -18,6 +18,7 @@ _OPTIONS = {
     "no_supports": {"type": "boolean"},
     "max_time": {"type": "number", "exclusiveMinimum": 0},
     "max_waste": {"type": "number", "minimum": 0},
+    "allow_adhesion_risk": {"type": "boolean"},
     "machine": _PATH, "process": _PATH, "filament": _PATH,
 }
 # Legacy v0.2 plan.json mapping when warning_policy is absent:
@@ -42,7 +43,7 @@ OPERATIONS = {op["name"]: op for op in (
     _operation("inspect", "Inspect a model, project or sliced plate.",
                {"path": _PATH}, ["path"], ["mode", "path"]),
     _operation("plan", "Validate inputs and plan candidate slices.",
-               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices", "warning_policy", "lock_z", "no_supports", "max_time", "max_waste", "orientation_ranking"]),
+               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices", "warning_policy", "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "orientation_ranking"]),
     _operation("optimize", "Slice candidates and select a winner.",
                _EXECUTION, ["source", "output"], ["winner", "best_3mf", "best_project_3mf"], True),
     _operation("execute", "Execute an optimization with a local request receipt.",

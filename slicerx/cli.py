@@ -96,6 +96,11 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Maximum allowed AMS waste (flush + tower) in grams (>= 0)",
     )
+    parser.add_argument(
+        "--allow-adhesion-risk",
+        action="store_true",
+        help="Allow candidates with new high geometric bed-adhesion/tipping risk to become winner",
+    )
 
 
 def _validate_workers(workers: int) -> int:
@@ -209,6 +214,7 @@ def _run_with_receipt(
             no_supports=plan.get("no_supports", False),
             max_time=plan.get("max_time"),
             max_waste=plan.get("max_waste"),
+            allow_adhesion_risk=plan.get("allow_adhesion_risk", False),
             _expected_plan=expected_plan,
             _plan_compat=plan_compat,
             _orientation_ranking=plan.get("orientation_ranking"),
@@ -253,6 +259,7 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
         raw["no_supports"] = False
         raw["max_time"] = None
         raw["max_waste"] = None
+        raw["allow_adhesion_risk"] = False
         compat = "v02"
     elif not any(key in raw for key in constraint_keys):
         raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
@@ -260,7 +267,18 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
         raw["no_supports"] = False
         raw["max_time"] = None
         raw["max_waste"] = None
+        raw["allow_adhesion_risk"] = False
         compat = "v03"
+    elif "allow_adhesion_risk" not in raw:
+        raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
+        raw["lock_z"], raw["no_supports"], raw["max_time"], raw["max_waste"] = normalize_constraints(
+            raw.get("lock_z", False),
+            raw.get("no_supports", False),
+            raw.get("max_time"),
+            raw.get("max_waste"),
+        )
+        raw["allow_adhesion_risk"] = False
+        compat = "v04_w1"
     else:
         raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
         raw["lock_z"], raw["no_supports"], raw["max_time"], raw["max_waste"] = normalize_constraints(
@@ -269,6 +287,8 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
             raw.get("max_time"),
             raw.get("max_waste"),
         )
+        if type(raw["allow_adhesion_risk"]) is not bool:
+            raise ValueError("Invalid ranking flags")
         compat = "v04"
     profiles = raw.get("profiles") or {}
     if not isinstance(profiles, dict):
@@ -453,6 +473,7 @@ def main(argv=None):
                 no_supports=args.no_supports,
                 max_time=args.max_time,
                 max_waste=args.max_waste,
+                allow_adhesion_risk=args.allow_adhesion_risk,
             )
             if args.save_plan:
                 saved_plan = {
@@ -487,6 +508,7 @@ def main(argv=None):
                     no_supports=args.no_supports,
                     max_time=args.max_time,
                     max_waste=args.max_waste,
+                    allow_adhesion_risk=args.allow_adhesion_risk,
                 )
                 _print(plan, args)
                 return 0
@@ -511,6 +533,7 @@ def main(argv=None):
                     no_supports=args.no_supports,
                     max_time=args.max_time,
                     max_waste=args.max_waste,
+                    allow_adhesion_risk=args.allow_adhesion_risk,
                 )
                 return _run_with_receipt(
                     request_id=args.request_id,
@@ -543,6 +566,7 @@ def main(argv=None):
                 no_supports=args.no_supports,
                 max_time=args.max_time,
                 max_waste=args.max_waste,
+                allow_adhesion_risk=args.allow_adhesion_risk,
             )
             _print(report, args)
             return 0 if report["winner"] else 3
