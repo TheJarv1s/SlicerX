@@ -116,6 +116,28 @@ class EngineV2Tests(unittest.TestCase):
             archive.writestr("Metadata/plate_1.gcode", "partial")
         self.assertFalse(verify_target(project)["ok"])
 
+    def test_inspect_header_only_slice_info_is_project_preflight(self):
+        project = self.root / "header-only.3mf"
+        write_project(self.source, project, project_config(self.source), strip_slice=True)
+        with ZipFile(project, "a") as archive:
+            archive.writestr(
+                "Metadata/slice_info.config",
+                '<?xml version="1.0" encoding="UTF-8"?><config><header>'
+                '<header_item key="X-BBL-Client-Type" value="slicer"/></header></config>',
+            )
+        self.assertEqual(inspect_source(project)["mode"], "project_preflight")
+        self.assertTrue(verify_target(project)["ok"])
+
+        with_plate = self.root / "plate-no-stats.3mf"
+        write_project(self.source, with_plate, project_config(self.source), strip_slice=True)
+        with ZipFile(with_plate, "a") as archive:
+            archive.writestr(
+                "Metadata/slice_info.config",
+                '<?xml version="1.0" encoding="UTF-8"?><config><plate/></config>',
+            )
+        with self.assertRaises(SliceError):
+            inspect_source(with_plate)
+
     def test_dry_run_and_profile_digest(self):
         plan = build_plan(self.source, budget=3)
         self.assertEqual(plan["stage1_orientations"], ["original", "x90", "x-90"])

@@ -129,4 +129,46 @@ class RoundtripTests(unittest.TestCase):
             self.assertEqual(len(calls),2);self.assertEqual(result['winner'],'original')
             self.assertEqual(cfg(p/'result/best.3mf')['before_layer_change_gcode'],'G92 E0')
 
+    def test_bambu_sentinel_keys_outside_diff_list_are_not_promoted(self):
+        from slicerx.project import normalized_config
+        bambu_cfg = {
+            'filament_colour': ['#F4EE2A', '#FFFFFF', '#000000', '#8E9089'],
+            'use_relative_e_distances': '1',
+            'gcode_flavor': 'marlin',
+            'before_layer_change_gcode': '',
+            'layer_change_gcode': 'M73 L1',
+            'enable_support': '1',
+            'sparse_infill_density': '5%',
+            'raft_first_layer_expansion': '-1',
+            'prime_tower_lift_height': '-1',
+            'tree_support_wall_count': '-1',
+            'filament_ramming_volumetric_speed': ['-1', '-1', '-1', '-1'],
+            'ensure_vertical_shell_thickness': 'enabled',
+            'different_settings_to_system': ['enable_support;skeleton_infill_density', '', '', '', '', ''],
+        }
+        result, reset_added = normalized_config(bambu_cfg)
+        self.assertTrue(reset_added)
+        self.assertEqual(result['before_layer_change_gcode'], 'G92 E0')
+        diffs = result['different_settings_to_system']
+        self.assertEqual(len(diffs), 6)
+        slots = [set(s.split(';')) - {''} for s in diffs]
+        for sentinel in (
+            'raft_first_layer_expansion',
+            'prime_tower_lift_height',
+            'tree_support_wall_count',
+            'filament_ramming_volumetric_speed',
+            'ensure_vertical_shell_thickness',
+        ):
+            for slot in slots:
+                self.assertNotIn(sentinel, slot)
+        self.assertIn('skeleton_infill_density', slots[0])
+        self.assertIn('enable_support', slots[0])
+        self.assertIn('sparse_infill_density', slots[0])
+        self.assertNotIn('enable_support', slots[-1])
+        self.assertNotIn('sparse_infill_density', slots[-1])
+        for fil_slot in slots[1:5]:
+            self.assertIn('filament_colour', fil_slot)
+        self.assertIn('before_layer_change_gcode', slots[-1])
+        self.assertNotIn('before_layer_change_gcode', slots[0])
+
 if __name__=='__main__':unittest.main()

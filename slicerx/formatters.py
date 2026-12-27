@@ -146,6 +146,9 @@ def compact_report(report: dict) -> dict:
         "unverified": list(report.get("unverified") or []),
         "candidates": [_compact_candidate(c) for c in (report.get("candidates") or []) if isinstance(c, dict)],
     }
+    for meta_key in ("request_id", "replayed"):
+        if meta_key in report:
+            out[meta_key] = report[meta_key]
     if report.get("error") is not None:
         out["error"] = report["error"]
     return out

@@ -1,6 +1,6 @@
 # Verification
 
-Release 0.2.0 is validated with **86 offline unit tests** (zero `ResourceWarning`s) covering selection, archive and geometry validation, round-trip compatibility, tuning policy, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
+Release 0.2.0 is validated with **92 offline unit tests** (zero `ResourceWarning`s) covering selection, archive and geometry validation, round-trip compatibility, tuning policy, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
 
 - [AXI CLI specification and safety guarantees](docs/axi-cli.md)
 - [Project round-trip compatibility and Bambu-mode GUI verification](docs/project-roundtrip.md)
@@ -12,7 +12,7 @@ No physical printer was connected. Print estimates, material use, mesh preservat
 
 ## 0.2.0 release
 
-- 86 offline tests passed (`uv run --no-sync python -m unittest discover -s tests -v`).
+- 92 offline tests passed (`uv run --no-sync python -m unittest discover -s tests -v`).
 - `scripts/smoke_transports.py` updated for 7 MCP tools, compact/full payload checks, and `doctor`/`plan`/`verify` routes, syntax-checked via `py_compile`.
 - Actual six-candidate Gothic Castle comparison and re-import reproduced the winner; both original and optimized were freshly sliced in the actual GUI with the correct Bambu P1S vendor preset (17h 24m 29s / 444.00 g -> 14h 44m 13s / 337.58 g, -15.3% time, -24.0% material).
 - Physical printing, broad multi-printer verification, and multi-plate support remain unverified/not implemented.

@@ -151,4 +151,4 @@ uv run python -m unittest discover -s tests -v
 
 ## Verification & license
 
-86 offline tests cover selection, archive and geometry validation, round-trip compatibility, tuning policy, TOON/JSON formatters, AXI CLI exit codes, atomic request receipts, workspace boundaries, MCP tools, and loopback REST endpoints. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).
+92 offline tests cover selection, archive and geometry validation, round-trip compatibility, tuning policy, TOON/JSON formatters, AXI CLI exit codes, atomic request receipts, workspace boundaries, MCP tools, and loopback REST endpoints. The CLI, MCP and REST routes have also been exercised with real OrcaSlicer slices on Windows (see [verification](VERIFICATION.md)). GitHub Actions runs offline tests, not live slicing. [Changelog](CHANGELOG.md) · [MIT License](LICENSE).

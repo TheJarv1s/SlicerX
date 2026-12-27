@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,8 +10,9 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from slicerx import cli
 from slicerx.contracts import OPERATIONS, get_operation_schema, search_operations, validate_request_id
-from slicerx.doctor import run_doctor
+from slicerx.doctor import _strip_ansi, run_doctor
 from slicerx.geometry import rotate_project
 from slicerx.receipts import OutcomeUnknownError, ReceiptConflictError, ReceiptStore, pid_is_alive
 
@@ -53,6 +56,42 @@ class ContractsTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["workspace_writable"])
         self.assertTrue(result["errors"])
+
+    @patch("slicerx.doctor.subprocess.run")
+    def test_doctor_parses_help_header_without_version_call(self, run):
+        samples = [
+            "OrcaSlicer-2.5.5:\nUsage: orca-slicer\n--export-statistics\n",
+            _strip_ansi("\x1b[2J\x1b[m\x1b[HOrcaSlicer\x1b]0;python.exe\x07\x1b[?25h\x1b[25l\x1b[HOrcaSlicer-2.5.5:\x1b[84X\r\n--export-statistics\r\n"),
+        ]
+        for stdout in samples:
+            with self.subTest(stdout=stdout[:30]):
+                run.reset_mock()
+                run.return_value = subprocess.CompletedProcess([], 0, stdout, "")
+                result = run_doctor(sys.executable)
+                self.assertTrue(result["ok"], result["errors"])
+                self.assertEqual(result["orca_version"], "2.5.5")
+                self.assertTrue(result["export_statistics"])
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0][-1], "--help")
+
+    @patch("slicerx.doctor.subprocess.run")
+    def test_doctor_skips_version_on_help_param_error(self, run):
+        run.return_value = subprocess.CompletedProcess([], 2, "setup params error\n", "")
+        result = run_doctor(sys.executable)
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(result["ok"])
+
+    @patch("slicerx.doctor.subprocess.run")
+    def test_doctor_cli_json_output_is_clean(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0, "OrcaSlicer-2.5.5:\n--export-statistics\n", "")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli.main(["doctor", "--orca", sys.executable, "--format", "json"])
+        self.assertEqual(code, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["orca_version"], "2.5.5")
+        self.assertTrue(parsed["export_statistics"])
 
     def test_rotate_discards_slice_metadata(self):
         model = ('<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'

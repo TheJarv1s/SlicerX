@@ -456,8 +456,16 @@ def inspect_source(path: Path) -> dict:
         return {"mode": "stl_preflight", "path": str(path), "size_bytes": path.stat().st_size,
                 "triangles": binary_stl_triangle_count(path)}
     with zipfile.ZipFile(path) as archive:
-        sliced = any(re.fullmatch(r"Metadata/plate_\d+\.(gcode|statistics\.json)", name)
-                     or name == "Metadata/slice_info.config" for name in archive.namelist())
+        names = archive.namelist()
+        sliced = any(re.fullmatch(r"Metadata/plate_\d+\.(gcode|statistics\.json)", name) for name in names)
+        if not sliced and "Metadata/slice_info.config" in names:
+            raw = _read(archive, "Metadata/slice_info.config")
+            if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                raise SliceError("Invalid slice XML")
+            try:
+                sliced = bool(ET.fromstring(raw).findall("plate"))
+            except ET.ParseError:
+                sliced = True
     if sliced:
         return {"mode": "sliced", "path": str(path), "metrics": asdict(read_metrics(path))}
     cfg = project_config(path)

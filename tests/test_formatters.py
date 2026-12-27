@@ -136,3 +136,12 @@ class FormattersTest(unittest.TestCase):
     def test_render_output_rejects_unknown_format(self):
         with self.assertRaises(ValueError):
             render_output({"ok": True}, fmt="yaml")
+
+    def test_compact_report_preserves_replay_metadata(self):
+        report = {**_sample_report(), "request_id": "live-req-01", "replayed": True}
+        comp = compact_report(report)
+        self.assertEqual(comp["request_id"], "live-req-01")
+        self.assertTrue(comp["replayed"])
+        toon = render_output(report, fmt="toon", full=False)
+        self.assertIn("replayed: true", toon)
+        self.assertIn("request_id: live-req-01", toon)
