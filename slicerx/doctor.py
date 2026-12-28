@@ -294,7 +294,15 @@ def run_doctor(explicit_orca=None, workspace=None) -> dict:
             writable = True
         except (OSError, ValueError) as exc:
             errors.append(f"Workspace is unavailable: {exc}")
+    local_printer_profiles = 0
+    if path is not None:
+        try:
+            from .profiles import discover_profiles
+            local_printer_profiles = int(discover_profiles(path, orca_version=version).get("machine_count", 0))
+        except Exception:
+            local_printer_profiles = 0
     return {"ok": not errors, "python_version": platform.python_version(), "python_ok": python_ok,
             "orca_path": str(path) if path else None, "orca_version": version,
+            "local_printer_profiles": local_printer_profiles,
             "export_statistics": supports_stats, "workspace": str(directory) if directory is not None else None,
             "workspace_writable": writable, "errors": errors}

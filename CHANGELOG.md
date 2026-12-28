@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.0] - 2026-12-28
+
+- **Wave 1 (profile remapping & stdlib mesh repair)**:
+  - Index local OrcaSlicer `.opc`/JSON printer profiles and add `--printer-profile <name|auto>` to remap 3MF projects onto local printer presets (e.g. `dragon.3mf`).
+  - Add pure-stdlib mesh health inspection and repair pipeline (`--repair {auto,always,off}`).
+- **Wave 2 (non-orthogonal SO(3) support faces & support-cradled adhesion)**:
+  - Extend the single-pass geometric pre-ranker to detect up to 2 external non-orthogonal planar support faces (`face-1`, `face-2`) using exact Rodrigues SO(3) rotations and vertex-exact bed grounding (`--no-non-orthogonal` disables).
+  - Add support-cradled first-layer adhesion classification (`support_cradled`, `combined_min_span_mm`, `combined_tipping_ratio`).
+- **Wave 3 (`--objective strong`, expanded Stage 2 levers & `combo-*` auto-combiner)**:
+  - Add `--objective strong` (alias `strength`), prioritizing lower Z-height, stronger walls/infill, and adhesion safety while keeping `structural_strength` in `UNVERIFIED`.
+  - Add verified Stage 2 levers: `ams-tower-compact` (`prime_tower_width=20`, `wipe_tower_wall_type=rectangle`, `prime_tower_brim_width=0`), `strong-walls` (`wall_loops=4`), `strong-infill` (`gyroid` 25%), and `infill-light` (`lightning` / `10%`).
+  - Add universal `combo-*` auto-combiner merging the top 2 compatible improving Stage 2 candidates.
+- **Wave 4 (smart per-object orientation & multi-plate AMS splitting)**:
+  - Add `rank_item_orientations` and `rotate_project_items` to evaluate each independent `<item>` separately and produce `items-best-orient` with bed grounding (`z_min = 0.0`) and non-overlapping AABB packing.
+  - Add `--multi-plate {auto,off}` (default `auto`), `plan_multi_plate_split`, and `split_project_plates` using OrcaSlicer's verified plate-grid origins (`--arrange 0`). Emits `multi-plate-split` (`group: "plate"`, `review_required: True`) to separate multicolor and monocolor items (or distinct monocolor filaments) across 2–4 plates, eliminating cross-part filament changes.
+  - Extend `read_metrics`, `inspect_first_layer`, `assess_adhesion_risk`, `formatters.py`, and `report.md` to aggregate multi-plate statistics and first-layer adhesion risk (worst plate governs, with fail-closed checks on every plate).
+  - Preserve backward compatibility with saved `v0.2`–`v0.5-w2` plans (`v05` digest includes `multi_plate`).
+
 ## [0.4.0] - 2026-12-28
 
 - **Wave 1 (smart Stage 1 pre-ranker, objectives & constraints)**:

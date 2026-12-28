@@ -15,9 +15,26 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 from xml.etree import ElementTree as ET
-from .adhesion import assess_adhesion_risk, evaluate_adhesion_block, inspect_first_layer
-from .geometry import inspect_geometry, GeometryError, rank_orientations, rotate_project, same_dimensions
+from .adhesion import assess_adhesion_risk, evaluate_adhesion_block, inspect_first_layer, needs_adhesion_brim
+from .geometry import (
+    CUSTOM_ORIENTATIONS,
+    GeometryError,
+    _is_identity_mat3,
+    _mat3_inv,
+    _mat3_mul,
+    _validate_so3_matrix,
+    inspect_geometry,
+    plan_multi_plate_split,
+    rank_item_orientations,
+    rank_orientations,
+    rotate_project,
+    rotate_project_items,
+    same_dimensions,
+    split_project_plates,
+)
+from .profiles import check_project_printer_support, remap_project_printer, resolve_target_printer
 from .project import project_config, normalized_config, prepare_project, write_project, validate_offline_config
+from .repair import DEFAULT_REPAIR_MODE, REPAIR_MODES, inspect_mesh_health, normalize_repair_mode, repair_mesh
 
 ORIENTATIONS = {
     "original": (), "x90": ("--rotate-x", "90"), "x-90": ("--rotate-x", "-90"),
@@ -25,12 +42,22 @@ ORIENTATIONS = {
 }
 MAX_METADATA = 24 * 1024 * 1024
 MAX_INPUT = 512 * 1024 * 1024
-CANONICAL_OBJECTIVES = ("balanced", "fast", "cheap", "low-waste")
-OBJECTIVE_ALIASES = {"time": "fast", "material": "cheap", "waste": "low-waste"}
+CANONICAL_OBJECTIVES = ("balanced", "fast", "cheap", "low-waste", "strong")
+OBJECTIVE_ALIASES = {"time": "fast", "material": "cheap", "waste": "low-waste", "strength": "strong"}
 OBJECTIVES = set(CANONICAL_OBJECTIVES) | set(OBJECTIVE_ALIASES)
 WARNING_POLICIES = ("no-new", "strict", "allow")
 DEFAULT_WARNING_POLICY = "no-new"
+MULTI_PLATE_MODES = ("auto", "off")
+DEFAULT_MULTI_PLATE_MODE = "auto"
 SCRIPT_KEYS = ("before_layer_change_gcode","layer_change_gcode","machine_start_gcode","machine_end_gcode","change_filament_gcode")
+
+
+def normalize_multi_plate_mode(mode: str | None = None) -> str:
+    if mode is None:
+        return DEFAULT_MULTI_PLATE_MODE
+    if not isinstance(mode, str) or mode not in MULTI_PLATE_MODES:
+        raise ValueError(f"Invalid --multi-plate mode: {mode!r}")
+    return mode
 
 
 def normalize_objective(objective: str) -> str:
@@ -145,6 +172,8 @@ class Metrics:
     profile: dict
     geometry: dict
     first_layer: dict | None = None
+    plate_count: int = 1
+    plates: tuple[dict, ...] | None = None
     @property
     def waste_grams(self): return self.tower_grams + self.flush_grams
 
@@ -159,6 +188,7 @@ class Candidate:
     review_required: bool = False
     overrides: dict | None = None
     anchor: str | None = None
+    combo_sources: tuple[str, ...] | None = None
 
 def _number(value, label, positive=False):
     if isinstance(value, bool):
@@ -175,48 +205,103 @@ def _read(z, name):
     return z.read(info)
 
 def read_metrics(path: Path) -> Metrics:
-    """Read verified statistics and slice_info from a sliced project (one plate)."""
+    """Read verified statistics and slice_info from a sliced project (1 or more plates)."""
     try:
         with zipfile.ZipFile(path) as z:
             names=z.namelist()
             if len(names)!=len(set(names)): raise SliceError("Duplicate archive entry")
-            stats=[n for n in names if re.fullmatch(r"Metadata/plate_[0-9]+\.statistics\.json",n)]
-            if len(stats)!=1: raise SliceError("Expected exactly one sliced plate with Orca statistics")
-            prefix=stats[0].removesuffix(".statistics.json")
-            if prefix+".gcode" not in names or z.getinfo(prefix+".gcode").file_size==0:
-                raise SliceError("Missing G-code: no validated slice")
+            matched_stats=[]
+            for n in names:
+                m=re.fullmatch(r"Metadata/plate_([0-9]+)\.statistics\.json",n)
+                if m: matched_stats.append((int(m.group(1)),n))
+            if not matched_stats: raise SliceError("Expected at least one sliced plate with Orca statistics")
+            matched_stats.sort(key=lambda item:item[0])
+            for _,stat_name in matched_stats:
+                prefix=stat_name.removesuffix(".statistics.json")
+                if prefix+".gcode" not in names or z.getinfo(prefix+".gcode").file_size==0:
+                    raise SliceError("Missing G-code: no validated slice")
             raw=_read(z,"Metadata/slice_info.config")
             if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
                 raise SliceError("Invalid slice XML")
-            plates=ET.fromstring(raw).findall("plate")
-            if len(plates)!=1: raise SliceError("Expected one plate in slice_info")
-            plate=plates[0]
-            meta={m.get("key"):m.get("value") for m in plate.findall("metadata")}
-            if meta.get("outside")!="false": raise SliceError("Out-of-bed or missing placement confirmation")
-            objects=plate.findall("object")
-            if not objects or any(o.get("skipped")!="false" for o in objects):
-                raise SliceError("Model missing or skipped")
-            warnings=tuple(f"{w.get('msg','unknown')} [level {w.get('level','?')}]" for w in plate.findall("warning"))
-            data=json.loads(_read(z,stats[0]))
-            if data.get("units",{}).get("time")!="s" or data.get("units",{}).get("weight")!="g":
-                raise SliceError("Unexpected statistics units")
-            summary=data["summary"]
-            seconds=_number(summary["time"],"time",True); grams=_number(summary["weight"],"weight",True)
-            changes=_number(summary["filament_changes"],"filament changes")
-            if changes!=int(changes): raise SliceError("Non-integer filament change count")
-            filaments=summary["filaments"]
-            if not filaments: raise SliceError("No filament data")
-            ids=tuple(sorted(int(f["id"]) for f in filaments if _number(f["weight"],"filament weight")>0))
-            if not ids: raise SliceError("No used filaments")
-            layer_ids=set()
-            for layer in plate.findall("./layer_filament_lists/layer_filament_list"):
-                for token in re.findall(r"\d+",layer.get("filament_list","")): layer_ids.add(int(token)+1)
-            if layer_ids and not layer_ids.issubset(set(ids)):
-                raise SliceError(f"Color loss: layer plan uses {sorted(layer_ids)}, actual G-code statistics use {list(ids)}")
-            components={name:sum(_number(f[name]["weight"],name) for f in filaments)
-                        for name in ("model","support","prime_tower","flush")}
+            plate_els=ET.fromstring(raw).findall("plate")
+            if len(plate_els)!=len(matched_stats):
+                raise SliceError(f"Plate count mismatch between statistics ({len(matched_stats)}) and slice_info ({len(plate_els)})")
+
+            if len(matched_stats)==1:
+                paired=[(matched_stats[0][0],plate_els[0],matched_stats[0][1])]
+            else:
+                el_by_idx={}
+                for pos,pl_el in enumerate(plate_els,start=1):
+                    pl_meta={m.get("key"):m.get("value") for m in pl_el.findall("metadata")}
+                    idx_raw=pl_meta.get("index")
+                    idx_val=int(idx_raw) if (idx_raw is not None and str(idx_raw).isdigit()) else pos
+                    if idx_val in el_by_idx:
+                        raise SliceError(f"Duplicate plate index {idx_val} in slice_info")
+                    el_by_idx[idx_val]=pl_el
+                paired=[]
+                for pid,stat_name in matched_stats:
+                    if pid not in el_by_idx:
+                        raise SliceError(f"Missing plate index {pid} in slice_info")
+                    paired.append((pid,el_by_idx[pid],stat_name))
+
+            total_seconds=0.0; total_grams=0.0
+            total_components={"model":0.0,"support":0.0,"prime_tower":0.0,"flush":0.0}
+            total_changes=0; total_objects=0
+            all_ids=set(); all_warnings=[]; seen_warnings=set()
+            generator=None
+            plate_summaries=[]
+
+            for pid,plate,stat_name in paired:
+                meta={m.get("key"):m.get("value") for m in plate.findall("metadata")}
+                if meta.get("outside")!="false": raise SliceError("Out-of-bed or missing placement confirmation")
+                objects=plate.findall("object")
+                if not objects or any(o.get("skipped")!="false" for o in objects):
+                    raise SliceError("Model missing or skipped")
+                for w in plate.findall("warning"):
+                    w_txt=f"{w.get('msg','unknown')} [level {w.get('level','?')}]"
+                    if w_txt not in seen_warnings:
+                        seen_warnings.add(w_txt); all_warnings.append(w_txt)
+                data=json.loads(_read(z,stat_name))
+                if data.get("units",{}).get("time")!="s" or data.get("units",{}).get("weight")!="g":
+                    raise SliceError("Unexpected statistics units")
+                gen=str(data["generator"])
+                if generator is None: generator=gen
+                elif gen!=generator: raise SliceError("Inconsistent generator across plates")
+                summary=data["summary"]
+                seconds=_number(summary["time"],"time",True); grams=_number(summary["weight"],"weight",True)
+                changes=_number(summary["filament_changes"],"filament changes")
+                if changes!=int(changes): raise SliceError("Non-integer filament change count")
+                filaments=summary["filaments"]
+                if not filaments: raise SliceError("No filament data")
+                ids=tuple(sorted(int(f["id"]) for f in filaments if _number(f["weight"],"filament weight")>0))
+                if not ids: raise SliceError("No used filaments")
+                layer_ids=set()
+                for layer in plate.findall("./layer_filament_lists/layer_filament_list"):
+                    for token in re.findall(r"\d+",layer.get("filament_list","")): layer_ids.add(int(token)+1)
+                if layer_ids and not layer_ids.issubset(set(ids)):
+                    raise SliceError(f"Color loss: layer plan uses {sorted(layer_ids)}, actual G-code statistics use {list(ids)}")
+                components={name:sum(_number(f[name]["weight"],name) for f in filaments)
+                            for name in ("model","support","prime_tower","flush")}
+                total_seconds+=seconds; total_grams+=grams
+                for name in total_components: total_components[name]+=components[name]
+                total_changes+=int(changes); total_objects+=len(objects)
+                all_ids.update(ids)
+                plate_summaries.append({
+                    "plate_id": pid,
+                    "seconds": round(seconds,3),
+                    "grams": round(grams,4),
+                    "model_grams": round(components["model"],4),
+                    "support_grams": round(components["support"],4),
+                    "tower_grams": round(components["prime_tower"],4),
+                    "flush_grams": round(components["flush"],4),
+                    "waste_grams": round(components["prime_tower"]+components["flush"],4),
+                    "changes": int(changes),
+                    "filament_ids": list(ids),
+                    "objects": [o.get("name") or o.get("identify_id") or "" for o in objects],
+                })
+
             cfg=json.loads(_read(z,"Metadata/project_settings.config"))
-            profile={k:cfg.get(k) for k in ("printer_model","printer_settings_id","print_settings_id","nozzle_diameter","curr_bed_type","filament_settings_id","filament_type","filament_colour","layer_height","initial_layer_print_height","wall_loops","top_shell_layers","bottom_shell_layers","top_shell_thickness","bottom_shell_thickness","sparse_infill_density","sparse_infill_pattern","enable_support","support_type","support_style","support_on_build_plate_only","support_threshold_angle","support_top_z_distance","support_bottom_z_distance","support_interface_top_layers","support_interface_bottom_layers","support_filament","support_interface_filament","enable_prime_tower","flush_into_infill","flush_into_support","flush_multiplier","print_sequence","fuzzy_skin","fuzzy_skin_thickness","fuzzy_skin_point_distance","seam_position","outer_wall_speed","inner_wall_speed","travel_speed","nozzle_temperature","textured_plate_temp","bed_temperature","scale","gcode_flavor","use_relative_e_distances","brim_type","brim_width")}
+            profile={k:cfg.get(k) for k in ("printer_model","printer_settings_id","print_settings_id","nozzle_diameter","curr_bed_type","filament_settings_id","filament_type","filament_colour","layer_height","initial_layer_print_height","wall_loops","top_shell_layers","bottom_shell_layers","top_shell_thickness","bottom_shell_thickness","sparse_infill_density","sparse_infill_pattern","enable_support","support_type","support_style","support_on_build_plate_only","support_threshold_angle","support_top_z_distance","support_bottom_z_distance","support_interface_top_layers","support_interface_bottom_layers","support_filament","support_interface_filament","enable_prime_tower","prime_tower_width","prime_tower_brim_width","wipe_tower_wall_type","flush_into_infill","flush_into_support","flush_multiplier","print_sequence","fuzzy_skin","fuzzy_skin_thickness","fuzzy_skin_point_distance","seam_position","outer_wall_speed","inner_wall_speed","travel_speed","nozzle_temperature","textured_plate_temp","bed_temperature","scale","gcode_flavor","use_relative_e_distances","brim_type","brim_width")}
             profile.update({k+"_sha256":_script_digest(cfg.get(k)) for k in SCRIPT_KEYS})
             if not profile["printer_model"] or not profile["curr_bed_type"] or not profile["filament_type"]:
                 raise SliceError("Effective printer, bed or filament configuration missing")
@@ -231,7 +316,25 @@ def read_metrics(path: Path) -> Metrics:
             geometry=inspect_geometry(path)
             z_height_mm = max((o["bounds_mm"][5] - o["bounds_mm"][2] for o in geometry["objects"]), default=None)
             first_layer = inspect_first_layer(path, z_height_mm=z_height_mm)
-            return Metrics(seconds,grams,components["model"],components["support"],components["prime_tower"],components["flush"],int(changes),warnings,str(data["generator"]),len(objects),ids,profile,geometry,first_layer)
+            p_count=len(paired)
+            return Metrics(
+                total_seconds,
+                total_grams,
+                total_components["model"],
+                total_components["support"],
+                total_components["prime_tower"],
+                total_components["flush"],
+                total_changes,
+                tuple(all_warnings),
+                generator or "",
+                total_objects,
+                tuple(sorted(all_ids)),
+                profile,
+                geometry,
+                first_layer,
+                plate_count=p_count,
+                plates=tuple(plate_summaries) if p_count>1 else None,
+            )
     except SliceError: raise
     except (OSError,ValueError,TypeError,KeyError,AttributeError,zipfile.BadZipFile,ET.ParseError,RuntimeError) as exc:
         raise SliceError(f"Invalid slice artifact: {exc}") from exc
@@ -279,6 +382,54 @@ def eligible_candidates(
         and passes_adhesion(c)
     ]
 
+def _metrics_z_height_mm(metrics: Metrics) -> float:
+    objs = (metrics.geometry or {}).get("objects") if isinstance(metrics.geometry, dict) else None
+    if isinstance(objs, list) and objs:
+        heights = [
+            float(o["bounds_mm"][5]) - float(o["bounds_mm"][2])
+            for o in objs
+            if isinstance(o, dict) and isinstance(o.get("bounds_mm"), (list, tuple)) and len(o["bounds_mm"]) >= 6
+        ]
+        if heights:
+            return max(0.0, max(heights))
+    fl = metrics.first_layer
+    if isinstance(fl, dict) and fl.get("z_height_mm") is not None:
+        try:
+            z = float(fl["z_height_mm"])
+            if math.isfinite(z) and z > 0.0:
+                return z
+        except (TypeError, ValueError):
+            pass
+    return 0.0
+
+
+def _profile_number(profile: dict, key: str, default: float, *, strip_percent: bool = False) -> float:
+    val = (profile or {}).get(key)
+    if isinstance(val, list):
+        val = val[0] if len(val) == 1 else None
+    if val is None or isinstance(val, bool):
+        return default
+    text = str(val).strip()
+    if strip_percent and text.endswith("%"):
+        text = text[:-1].strip()
+    try:
+        num = float(text)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _infill_strength_factor(pattern) -> float:
+    pat = str(pattern or "").strip().lower()
+    if pat in ("gyroid", "cubic", "3dhoneycomb", "adaptivecubic", "supportcubic"):
+        return 1.0
+    if pat in ("crosshatch", "triangles", "tri-hexagon", "honeycomb", "octet"):
+        return 0.5
+    if pat == "lightning":
+        return -1.5
+    return 0.0
+
+
 def _candidate_score(candidate, base_metrics, objective, *, has_ams_waste: bool = True):
     obj = normalize_objective(objective)
     m = candidate.metrics
@@ -290,6 +441,32 @@ def _candidate_score(candidate, base_metrics, objective, *, has_ams_waste: bool 
         if has_ams_waste:
             return (m.waste_grams, m.changes, m.grams, m.seconds, candidate.orientation != "original")
         return (m.seconds / base_metrics.seconds + m.grams / base_metrics.grams, m.waste_grams, candidate.orientation != "original")
+    if obj == "strong":
+        base_z = max(_metrics_z_height_mm(base_metrics), 1e-6)
+        cand_z = max(_metrics_z_height_mm(m), 1e-6)
+        z_term = cand_z / base_z
+        sup_term = 0.25 * (m.support_grams / max(m.grams, 1e-6))
+        adh_term = 0.0
+        if isinstance(m.first_layer, dict):
+            adh_risk = assess_adhesion_risk(
+                m.first_layer,
+                base_metrics.first_layer if candidate.orientation != "original" else None,
+            )["adhesion_risk"]
+            if adh_risk == "high":
+                adh_term = 0.35
+            elif adh_risk == "medium":
+                adh_term = 0.15
+        base_walls = _profile_number(base_metrics.profile, "wall_loops", 2.0)
+        cand_walls = _profile_number(m.profile, "wall_loops", base_walls)
+        wall_bonus = 0.18 * (cand_walls - base_walls)
+        base_dens = _profile_number(base_metrics.profile, "sparse_infill_density", 15.0, strip_percent=True)
+        cand_dens = _profile_number(m.profile, "sparse_infill_density", base_dens, strip_percent=True)
+        density_bonus = 0.012 * (cand_dens - base_dens)
+        base_pat = _infill_strength_factor((base_metrics.profile or {}).get("sparse_infill_pattern"))
+        cand_pat = _infill_strength_factor((m.profile or {}).get("sparse_infill_pattern"))
+        pattern_bonus = 0.10 * (cand_pat - base_pat)
+        strength_cost = z_term + sup_term + adh_term - (wall_bonus + density_bonus + pattern_bonus)
+        return (round(strength_cost, 6), m.seconds, m.grams, candidate.orientation != "original")
     return (m.seconds / base_metrics.seconds + m.grams / base_metrics.grams, m.waste_grams, candidate.orientation != "original")
 
 
@@ -487,10 +664,35 @@ def _save_report(directory, report):
         active_constraints.append(f"max_time={report['max_time']:g}s")
     if report.get("max_waste") is not None:
         active_constraints.append(f"max_waste={report['max_waste']:g}g")
+    if report.get("multi_plate") == "off":
+        rows.append("Multi-plate: off")
     if report.get("allow_adhesion_risk"):
         active_constraints.append("allow_adhesion_risk=true")
     if active_constraints:
         rows.append("Constraints: " + "; ".join(active_constraints))
+    pr = report.get("printer_remap")
+    if isinstance(pr, dict):
+        if pr.get("applied"):
+            bed = pr.get("bed_size_mm")
+            bed_s = f" ({bed[0]:g}x{bed[1]:g}x{bed[2]:g}mm)" if isinstance(bed, list) and len(bed) >= 3 else ""
+            rows.append(f"Printer remap: {pr.get('from_printer')} -> {pr.get('to_printer')}{bed_s}; reason: {pr.get('reason')}")
+        elif pr.get("reason"):
+            rows.append(f"Printer remap: none ({pr.get('reason')})")
+    mr = report.get("mesh_repair")
+    if isinstance(mr, dict):
+        if mr.get("applied"):
+            b = mr.get("before") or {}
+            a = mr.get("after") or {}
+            rows.append(
+                f"Mesh repair ({mr.get('mode')}): applied (steps={','.join(mr.get('steps') or [])}, "
+                f"open_edges {b.get('open_edges')}->{a.get('open_edges')}, "
+                f"winding {b.get('inconsistent_winding_edges')}->{a.get('inconsistent_winding_edges')}, "
+                f"aabb_delta={mr.get('aabb_delta_mm')}mm)"
+            )
+        elif mr.get("rolled_back"):
+            rows.append(f"Mesh repair ({mr.get('mode')}): rolled back ({mr.get('reason')})")
+        elif mr.get("reason"):
+            rows.append(f"Mesh repair ({mr.get('mode')}): skipped ({mr.get('reason')})")
     ranking = report.get("orientation_ranking")
     if isinstance(ranking, dict) and isinstance(ranking.get("orientations"), list) and ranking["orientations"]:
         is_mc = bool(ranking.get("is_multicolor"))
@@ -525,6 +727,10 @@ def _save_report(directory, report):
             parts.append(f"diff: {diff_str}")
         if alt.get("adhesion_risk") in ("medium", "high"):
             parts.append(f"adhesion warning: {alt['adhesion_risk']}")
+        if alt.get("combo_sources"):
+            parts.append("sources: " + " + ".join(str(s) for s in alt["combo_sources"]))
+        if alt.get("plate_count") and alt["plate_count"] > 1:
+            parts.append(f"plates={alt['plate_count']}")
         if alt.get("note"):
             parts.append(f"note: {alt['note']}")
         parts.append(f"export: slicerx export-candidate {directory} {alt.get('name')}")
@@ -553,14 +759,25 @@ def _save_report(directory, report):
             if c.get("adhesion_blocked"):
                 status += "; ADHESION_BLOCKED: " + str(c.get("adhesion_risk") or "high")
             elif c.get("adhesion_risk") in ("medium", "high"):
-                status += f"; adhesion: {c['adhesion_risk']}"
+                reasons = c.get("adhesion_reasons") or []
+                if c.get("adhesion_risk") == "medium" and reasons and all(str(r).startswith("support_cradled") for r in reasons):
+                    status += "; adhesion: medium (support_cradled)"
+                else:
+                    status += f"; adhesion: {c['adhesion_risk']}"
             if c.get("review_required"):status+="; REVIEW: "+str(c.get("overrides") or "settings/layout tradeoff")
+            if m.get("plate_count",1)>1:
+                status=f"plates={m['plate_count']}; "+status
             fl = c.get("first_layer") or m.get("first_layer")
             if isinstance(fl, dict):
                 fl_parts = [f"{fl.get('model_contact_area_mm2', 0):.1f}mm²"]
                 if fl.get("has_brim"):
                     fl_parts.append(f"+brim {fl.get('brim_area_mm2', 0):.1f}mm²")
-                if fl.get("tipping_ratio") is not None:
+                if fl.get("support_cradled"):
+                    fl_parts.append(f"sup={fl.get('support_contact_area_mm2', 0):.0f}mm²")
+                    if fl.get("combined_tipping_ratio") is not None:
+                        fl_parts.append(f"comb_tip={fl['combined_tipping_ratio']:.2f}")
+                    fl_parts.append("support_cradled")
+                elif fl.get("tipping_ratio") is not None:
                     fl_parts.append(f"tip={fl['tipping_ratio']:.2f}")
                 if c.get("adhesion_risk"):
                     fl_parts.append(str(c["adhesion_risk"]))
@@ -568,8 +785,60 @@ def _save_report(directory, report):
             else:
                 fl_text = "—"
             rows.append(f"| {c['orientation']} | {m['seconds']:.1f} | {m['grams']:.3f} | {m['flush_grams']:.3f} | {m['tower_grams']:.3f} | {m['support_grams']:.3f} | {m['changes']} | {fl_text.replace('|','/')} | {status.replace('|','/')} |")
+    mp_cands = [c for c in report["candidates"] if isinstance(c.get("metrics"), dict) and c["metrics"].get("plates")]
+    if mp_cands:
+        rows += ["", "## Multi-plate breakdown", ""]
+        for c in mp_cands:
+            rows.append(f"**{c['orientation']}** ({c['metrics'].get('plate_count', len(c['metrics']['plates']))} plates):")
+            rows += ["", "| Plate | Time (s) | Filament (g) | Supports (g) | Waste (g) | Changes | Objects |", "|---:|---:|---:|---:|---:|---:|---|"]
+            for p_info in c["metrics"]["plates"]:
+                objs_txt = ", ".join(str(o) for o in (p_info.get("objects") or []))
+                rows.append(
+                    f"| {p_info.get('plate_id')} | {p_info.get('seconds', 0):.1f} | {p_info.get('grams', 0):.3f} | "
+                    f"{p_info.get('support_grams', 0):.3f} | {p_info.get('waste_grams', 0):.3f} | "
+                    f"{p_info.get('changes', 0)} | {objs_txt.replace('|', '/')} |"
+                )
+            rows.append("")
     rows.append("\nInput unchanged. Orientation may change strength/surface quality; inspect the result in Orca before printing. Warnings are never silently discarded. Settings marked REVIEW need explicit approval to rank. Pareto options: "+", ".join(report.get("pareto",[]))+".")
     (directory/"report.md").write_text("\n".join(rows)+"\n",encoding="utf-8")
+
+def _compact_mesh_health(health: dict) -> dict:
+    out = {
+        "is_watertight": health.get("is_watertight"),
+        "open_edges": health.get("open_edges"),
+        "non_manifold_edges": health.get("non_manifold_edges"),
+        "inconsistent_winding_edges": health.get("inconsistent_winding_edges"),
+        "needs_repair": bool(health.get("needs_repair", False)),
+    }
+    if health.get("skipped_large_mesh"):
+        out["skipped_large_mesh"] = True
+    return out
+
+
+def _normalize_printer_profile(printer_profile: str | None) -> str | None:
+    if printer_profile is None:
+        return None
+    if not isinstance(printer_profile, str) or not printer_profile.strip():
+        raise ValueError("Invalid --printer-profile value")
+    return printer_profile.strip()
+
+
+def _normalize_custom_rotations(custom_rotations: dict | None) -> dict[str, list[float]]:
+    if custom_rotations is None:
+        return {}
+    if not isinstance(custom_rotations, dict):
+        raise ValueError("custom_rotations must be a JSON object")
+    out: dict[str, list[float]] = {}
+    for name, mat in custom_rotations.items():
+        if not isinstance(name, str) or name not in CUSTOM_ORIENTATIONS:
+            raise ValueError(f"Unsupported custom orientation name: {name!r}")
+        try:
+            validated = _validate_so3_matrix(mat)
+        except GeometryError as exc:
+            raise ValueError(f"Invalid custom rotation matrix for {name}: {exc}") from exc
+        out[name] = [round(v, 12) for v in validated]
+    return out
+
 
 def _build_plan_internal(
     source,
@@ -589,8 +858,15 @@ def _build_plan_internal(
     max_time: float | None = None,
     max_waste: float | None = None,
     allow_adhesion_risk: bool = False,
+    printer_profile: str | None = None,
+    repair: str = DEFAULT_REPAIR_MODE,
+    allow_non_orthogonal: bool = True,
+    multi_plate: str = DEFAULT_MULTI_PLATE_MODE,
     *,
     _include_ranking: bool = True,
+    _orca_exe: Path | None = None,
+    _include_mesh_health: bool = True,
+    _custom_rotations: dict | None = None,
 ) -> tuple[dict, dict[str, str]]:
     from .tuning import SEARCH_MODES
     source = Path(source).resolve()
@@ -603,28 +879,89 @@ def _build_plan_internal(
     norm_objective = normalize_objective(objective)
     if type(timeout) is not int or not 1 <= timeout <= 1800:
         raise ValueError("Timeout must be 1..1800 seconds")
-    if type(allow_warnings) is not bool or type(allow_tradeoffs) is not bool or type(allow_adhesion_risk) is not bool:
+    if (
+        type(allow_warnings) is not bool
+        or type(allow_tradeoffs) is not bool
+        or type(allow_adhesion_risk) is not bool
+        or type(allow_non_orthogonal) is not bool
+    ):
         raise ValueError("Invalid ranking flags")
     lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
     policy = normalize_warning_policy(warning_policy, allow_warnings)
     effective_allow = policy == "allow"
+    norm_printer_profile = _normalize_printer_profile(printer_profile)
+    norm_repair = normalize_repair_mode(repair)
+    norm_multi_plate = normalize_multi_plate_mode(multi_plate)
+    supplied_custom = _normalize_custom_rotations(_custom_rotations)
+    allowed_orient_names = set(ORIENTATIONS) | set(CUSTOM_ORIENTATIONS)
     if orientations is not None and (not isinstance(orientations, (list, tuple))
-                                    or any(not isinstance(o, str) or o not in ORIENTATIONS for o in orientations)):
+                                    or any(not isinstance(o, str) or o not in allowed_orient_names for o in orientations)):
         raise ValueError("Invalid orientations")
-    limit = budget if search == "orientation" else max(1, min(6, budget // 2))
+    printer_remap_preview = None
+    if norm_printer_profile is not None:
+        if source.suffix.lower() == ".stl":
+            if norm_printer_profile.lower() != "auto":
+                raise ValueError("--printer-profile applies to 3MF projects; STL uses --machine/--process/--filament")
+            printer_remap_preview = {
+                "applied": False,
+                "from_printer": None,
+                "to_printer": None,
+                "reason": "non_3mf_input",
+                "bed_size_mm": None,
+            }
+        else:
+            decision = resolve_target_printer(norm_printer_profile, source, orca_exe=_orca_exe)
+            printer_remap_preview = {
+                "applied": bool(decision["applied"]),
+                "from_printer": decision["from_printer"],
+                "to_printer": decision["to_printer"],
+                "reason": decision["reason"],
+                "bed_size_mm": decision["bed_size_mm"],
+            }
+    if search == "orientation":
+        limit = budget
+    elif orientations is None and search == "full" and 8 <= budget <= 9:
+        limit = 3
+    else:
+        limit = max(1, min(6, budget // 2))
     orientation_ranking = None
+    detected_custom: dict[str, list[float]] = dict(supplied_custom)
+    effective_non_ortho = allow_non_orthogonal and (not lock_z)
     if lock_z:
         order = ["original"]
+        detected_custom = {}
     elif orientations is None:
         if _include_ranking:
-            orientation_ranking = rank_orientations(source, objective=norm_objective)
+            orientation_ranking = rank_orientations(
+                source, objective=norm_objective, allow_non_orthogonal=effective_non_ortho
+            )
             order = list(orientation_ranking["recommended_order"])[:limit]
+            for k, v in (orientation_ranking.get("custom_rotations") or {}).items():
+                detected_custom.setdefault(k, v)
         else:
             order = list(ORIENTATIONS)[:limit]
     else:
         if _include_ranking:
-            orientation_ranking = rank_orientations(source, objective=norm_objective)
+            orientation_ranking = rank_orientations(
+                source, objective=norm_objective, allow_non_orthogonal=effective_non_ortho
+            )
+            for k, v in (orientation_ranking.get("custom_rotations") or {}).items():
+                detected_custom.setdefault(k, v)
+        for o in orientations:
+            if o not in ORIENTATIONS and o not in detected_custom:
+                raise ValueError(f"Invalid orientation {o!r}: non-orthogonal face not detected for this model")
         order = list(dict.fromkeys(["original", *orientations]))[:limit]
+    active_custom_rotations = {
+        o: [round(float(v), 12) for v in detected_custom[o]]
+        for o in order
+        if o in detected_custom
+    }
+    mesh_health_summary = None
+    if _include_mesh_health:
+        try:
+            mesh_health_summary = _compact_mesh_health(inspect_mesh_health(source))
+        except Exception:
+            mesh_health_summary = None
     profiles = {}
     if source.suffix.lower()==".stl":
         _profile_args(machine,process,filament)
@@ -646,19 +983,31 @@ def _build_plan_internal(
         "max_time": max_time, "max_waste": max_waste,
     }
     v04_params = {**v04_w1_params, "allow_adhesion_risk": allow_adhesion_risk}
+    v05_w1_params = {**v04_params, "printer_profile": norm_printer_profile, "repair": norm_repair}
+    v05_w2_params = {
+        **v05_w1_params,
+        "allow_non_orthogonal": allow_non_orthogonal,
+        "custom_rotations": active_custom_rotations,
+    }
+    v05_params = {**v05_w2_params, "multi_plate": norm_multi_plate}
     digests = {
         "v02": hashlib.sha256(json.dumps({**v02_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v03": hashlib.sha256(json.dumps({**v03_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v04_w1": hashlib.sha256(json.dumps({**v04_w1_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v04": hashlib.sha256(json.dumps({**v04_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v05_w1": hashlib.sha256(json.dumps({**v05_w1_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v05_w2": hashlib.sha256(json.dumps({**v05_w2_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v05": hashlib.sha256(json.dumps({**v05_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
     }
     plan = {
-        **v04_params,
+        **v05_params,
         "input": str(source),
         "input_sha256": _hash(source),
-        "params_sha256": digests["v04"],
+        "params_sha256": digests["v05"],
         "max_slices": len(order) if search == "orientation" else budget,
         "orientation_ranking": orientation_ranking,
+        "printer_remap": printer_remap_preview,
+        "mesh_health": mesh_health_summary,
     }
     return plan, digests
 
@@ -681,11 +1030,21 @@ def build_plan(
     max_time: float | None = None,
     max_waste: float | None = None,
     allow_adhesion_risk: bool = False,
+    printer_profile: str | None = None,
+    repair: str = DEFAULT_REPAIR_MODE,
+    allow_non_orthogonal: bool = True,
+    multi_plate: str = DEFAULT_MULTI_PLATE_MODE,
+    *,
+    orca_exe: Path | None = None,
 ) -> dict:
     plan, _ = _build_plan_internal(
         source, orientations, objective, machine, process, filament,
         timeout, allow_warnings, search, budget, allow_tradeoffs, warning_policy,
         lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
+        printer_profile=printer_profile, repair=repair,
+        allow_non_orthogonal=allow_non_orthogonal,
+        multi_plate=multi_plate,
+        _orca_exe=orca_exe,
     )
     return plan
 
@@ -719,38 +1078,67 @@ def optimize(
     max_time: float | None = None,
     max_waste: float | None = None,
     allow_adhesion_risk: bool = False,
+    printer_profile: str | None = None,
+    repair: str = DEFAULT_REPAIR_MODE,
+    allow_non_orthogonal: bool = True,
+    multi_plate: str = DEFAULT_MULTI_PLATE_MODE,
     *,
     _expected_plan=None,
     _legacy_v02_plan: bool = False,
     _plan_compat: str | None = None,
     _orientation_ranking: dict | None = None,
+    _custom_rotations: dict | None = None,
 ):
     source,output,exe=map(lambda x:Path(x).resolve(),(source,output,exe))
-    from .tuning import adhesion_brim_variant, ams_variant_note, plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
+    from .tuning import (
+        adhesion_brim_variant,
+        ams_variant_note,
+        pareto,
+        plan_variants,
+        rank_candidates,
+        same_rigid_shape,
+        select_combo_variant,
+        validate_variant,
+        variant_note,
+    )
     if type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("Workers must be an integer from 1 to 4")
-    if type(allow_adhesion_risk) is not bool:
+    if type(allow_adhesion_risk) is not bool or type(allow_non_orthogonal) is not bool:
         raise ValueError("Invalid ranking flags")
     norm_objective = normalize_objective(objective)
     lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
     policy = normalize_warning_policy(warning_policy, allow_warnings)
     effective_allow = policy == "allow"
-    compat = _plan_compat or ("v02" if _legacy_v02_plan else "v04")
-    def checked_plan(include_ranking: bool = True):
+    norm_printer_profile = _normalize_printer_profile(printer_profile)
+    norm_repair = normalize_repair_mode(repair)
+    norm_multi_plate = normalize_multi_plate_mode(multi_plate)
+    compat = _plan_compat or ("v02" if _legacy_v02_plan else "v05")
+    active_custom_for_check = _custom_rotations
+    resolved_order_for_check = orientations
+    def checked_plan(include_ranking: bool = True, include_mesh_health: bool = False):
+        eff_orients = orientations if include_ranking else resolved_order_for_check
         plan, digests = _build_plan_internal(
-            source, orientations, objective, machine, process, filament, timeout,
+            source, eff_orients, objective, machine, process, filament, timeout,
             allow_warnings, search, budget, allow_tradeoffs, warning_policy,
             lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
-            _include_ranking=include_ranking,
+            printer_profile=norm_printer_profile, repair=norm_repair,
+            allow_non_orthogonal=allow_non_orthogonal,
+            multi_plate=norm_multi_plate,
+            _include_ranking=include_ranking, _orca_exe=exe,
+            _include_mesh_health=include_mesh_health,
+            _custom_rotations=active_custom_for_check,
         )
         expected_digest = digests[compat]
         if _expected_plan is not None and (plan["input_sha256"], expected_digest) != _expected_plan:
             raise SliceError("Input or optimization parameters differ from the submitted plan")
         return plan
 
-    plan = checked_plan(include_ranking=(_orientation_ranking is None))
+    plan = checked_plan(include_ranking=(_orientation_ranking is None), include_mesh_health=False)
     orientation_ranking = _orientation_ranking if _orientation_ranking is not None else plan.get("orientation_ranking")
     order = plan["stage1_orientations"]
+    resolved_order_for_check = order
+    custom_rotations = dict(plan.get("custom_rotations") or {})
+    active_custom_for_check = custom_rotations
     before = plan["input_sha256"]
     output.mkdir(parents=True, exist_ok=False)
     candidates=[]
@@ -759,9 +1147,66 @@ def optimize(
     prepared_geometry=None
     expected_profile=None
     input_reset=False
+    printer_remap=None
+    mesh_repair=None
+
+    working_input = source
+    if source.suffix.lower() == ".3mf" and norm_printer_profile is not None:
+        remapped_tmp = output / "_remapped-input.3mf"
+        printer_remap = remap_project_printer(
+            working_input, remapped_tmp, target_printer=norm_printer_profile, orca_exe=exe
+        )
+        if printer_remap.get("applied"):
+            working_input = remapped_tmp
+        else:
+            remapped_tmp.unlink(missing_ok=True)
+    elif norm_printer_profile is not None:
+        printer_remap = {
+            "applied": False,
+            "from_printer": None,
+            "to_printer": None,
+            "reason": "non_3mf_input",
+            "bed_size_mm": None,
+        }
+
+    if norm_repair == "off":
+        mesh_repair = {"mode": "off", "applied": False, "rolled_back": False, "reason": "disabled"}
+    else:
+        repaired_tmp = output / (
+            "_repaired-input.3mf" if source.suffix.lower() == ".3mf" else "prepared-input.stl"
+        )
+        if norm_repair == "always":
+            r_res = repair_mesh(working_input, repaired_tmp)
+            mesh_repair = {"mode": "always", **r_res}
+            if r_res.get("applied"):
+                working_input = repaired_tmp
+            else:
+                repaired_tmp.unlink(missing_ok=True)
+        else:
+            health = inspect_mesh_health(working_input)
+            if health.get("needs_repair"):
+                r_res = repair_mesh(working_input, repaired_tmp)
+                mesh_repair = {"mode": "auto", **r_res}
+                if r_res.get("applied"):
+                    working_input = repaired_tmp
+                else:
+                    repaired_tmp.unlink(missing_ok=True)
+            else:
+                mesh_repair = {
+                    "mode": "auto",
+                    "applied": False,
+                    "rolled_back": False,
+                    "reason": "skipped_large_mesh" if health.get("skipped_large_mesh") else "mesh_healthy",
+                    "before": health,
+                }
+
     if source.suffix.lower()==".3mf":
         prepared_source=output/"prepared-input.3mf"
-        expected_profile,input_reset=prepare_project(source,prepared_source)
+        expected_profile,input_reset=prepare_project(working_input,prepared_source)
+        for tmp_name in ("_remapped-input.3mf", "_repaired-input.3mf"):
+            (output / tmp_name).unlink(missing_ok=True)
+    else:
+        prepared_source = working_input
     def evaluate_orientation(o):
         work=output/o;work.mkdir()
         (work/"data").mkdir()
@@ -769,11 +1214,30 @@ def optimize(
         target=work/"sliced.3mf"
         try:
             candidate_source=prepared_source
-            if source.suffix.lower()==".3mf" and o!="original":
+            effective_custom=custom_rotations
+            if o in custom_rotations:
                 candidate_source=work/"rotated-input.3mf"
-                item_bounds=[obj["bounds_mm"] for obj in prepared_geometry["objects"]] if prepared_geometry is not None else None
-                rotate_project(prepared_source,candidate_source,o,item_bounds=item_bounds)
-            args=build_command(exe,candidate_source,work,o,machine,process,filament,timeout=timeout)
+                if source.suffix.lower()==".3mf":
+                    rotate_project(prepared_source,candidate_source,o,custom_rotations=custom_rotations)
+                else:
+                    orig_lin=(
+                        base.geometry["objects"][0].get("linear_transform")
+                        if (base and base.geometry.get("objects")) else None
+                    )
+                    rot_req=custom_rotations[o]
+                    if orig_lin is not None and not _is_identity_mat3(orig_lin, tol=1e-6):
+                        inv_orig=_mat3_inv(orig_lin)
+                        if inv_orig is not None:
+                            rot_req=list(_mat3_mul(rot_req, inv_orig))
+                    effective_custom={o: rot_req}
+                    rotate_project(Path(original.path),candidate_source,o,custom_rotations=effective_custom)
+                args=build_command(exe,candidate_source,work,"original",None,None,None,timeout=timeout)
+            else:
+                if source.suffix.lower()==".3mf" and o!="original":
+                    candidate_source=work/"rotated-input.3mf"
+                    item_bounds=[obj["bounds_mm"] for obj in prepared_geometry["objects"]] if prepared_geometry is not None else None
+                    rotate_project(prepared_source,candidate_source,o,item_bounds=item_bounds)
+                args=build_command(exe,candidate_source,work,o,machine,process,filament,timeout=timeout)
             metrics=_slice_candidate(args,work,timeout,runner,exe)
             if expected_profile is not None:
                 from .tuning import _equal
@@ -787,7 +1251,13 @@ def optimize(
                 ref_geometry=prepared_geometry if prepared_geometry is not None else base.geometry
                 if (metrics.object_count,metrics.filament_ids,metrics.profile,metrics.generator,metrics.geometry["mesh_signatures"])!=(base.object_count,base.filament_ids,base.profile,base.generator,base.geometry["mesh_signatures"]):
                     raise SliceError("Candidate changed object count, used filaments, effective profile, mesh/paint signature or engine")
-                if not same_dimensions(ref_geometry,metrics.geometry,o,allow_inplane_rotation=True) or not same_rigid_shape(base.geometry,metrics.geometry):
+                if not same_dimensions(
+                    ref_geometry,
+                    metrics.geometry,
+                    o,
+                    allow_inplane_rotation=True,
+                    custom_rotations=effective_custom if o in effective_custom else None,
+                ) or not same_rigid_shape(base.geometry,metrics.geometry):
                     raise SliceError("Candidate dimensions changed beyond the requested rigid rotation")
         except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc: err=str(exc)
         return Candidate(o,str(target),metrics,err,round(time.monotonic()-begin,3))
@@ -826,51 +1296,87 @@ def optimize(
                 target=work/"sliced.3mf"
                 try:
                     candidate_source=Path(target_anchor.path)
-                    if v.item_index is not None:
+                    if v.plate_groups is not None:
+                        candidate_source=work/"split-input.3mf"
+                        item_bounds=[obj["bounds_mm"] for obj in target_anchor.metrics.geometry["objects"]]
+                        split_project_plates(Path(target_anchor.path),candidate_source,v.plate_groups,item_bounds=item_bounds)
+                    elif v.item_orientations is not None:
+                        candidate_source=work/"rotated-input.3mf"
+                        item_bounds=[obj["bounds_mm"] for obj in target_anchor.metrics.geometry["objects"]]
+                        rotate_project_items(Path(target_anchor.path),candidate_source,v.item_orientations,item_bounds=item_bounds)
+                    elif v.item_index is not None:
                         candidate_source=work/"rotated-input.3mf"
                         item_bounds=[obj["bounds_mm"] for obj in target_anchor.metrics.geometry["objects"]]
                         rotate_project(Path(target_anchor.path),candidate_source,v.orientation,v.item_index,item_bounds=item_bounds)
                     args=build_command(exe,candidate_source,work,"original",None,None,None,arrange=v.arrange,overrides=v.overrides,timeout=timeout)
                     metrics=_slice_candidate(args,work,timeout,runner,exe);validate_variant(target_anchor.metrics,metrics,v)
                 except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc:err=str(exc)
-                return Candidate(v.name,str(target),metrics,err,round(time.monotonic()-begin,3),v.group,v.review_required,v.overrides,target_anchor.orientation)
+                return Candidate(v.name,str(target),metrics,err,round(time.monotonic()-begin,3),v.group,v.review_required,v.overrides,target_anchor.orientation,v.combo_sources)
 
             def _needs_brim(cand):
                 if not cand or not cand.metrics or not isinstance(cand.metrics.first_layer, dict):
                     return False
-                if cand.metrics.first_layer.get("has_brim"):
-                    return False
                 b_fl = base.first_layer if (base and cand.orientation != "original") else None
-                return assess_adhesion_risk(cand.metrics.first_layer, b_fl)["adhesion_risk"] in ("high", "medium")
+                return needs_adhesion_brim(cand.metrics.first_layer, b_fl)
 
             brim_pair = None
             for cand_check in (best_stage1, anchor):
                 if _needs_brim(cand_check):
-                    brim_v = adhesion_brim_variant(cand_check.metrics)
+                    b_fl = base.first_layer if (base and cand_check.orientation != "original") else None
+                    brim_v = adhesion_brim_variant(cand_check.metrics, baseline_first_layer=b_fl)
                     if brim_v is not None:
                         brim_pair = (brim_v, cand_check)
                         break
 
+            item_rankings = None
+            multi_plate_plan = None
+            if anchor.metrics.object_count >= 2 and source.suffix.lower() == ".3mf":
+                if not lock_z:
+                    try:
+                        item_rankings = rank_item_orientations(Path(anchor.path), objective=norm_objective, lock_z=lock_z)
+                    except (GeometryError, OSError, ValueError, zipfile.BadZipFile):
+                        item_rankings = None
+                if norm_multi_plate == "auto":
+                    try:
+                        multi_plate_plan = plan_multi_plate_split(Path(anchor.path))
+                    except (GeometryError, OSError, ValueError, zipfile.BadZipFile):
+                        multi_plate_plan = None
+
             remaining=budget-len(candidates)
             brim_slots = 1 if (brim_pair is not None and remaining >= 1) else 0
-            reserve=1 if search=="full" and (remaining - brim_slots)>=4 else 0
-            planned=plan_variants(anchor.metrics,search,max(0, remaining - brim_slots),lock_z=lock_z,objective=norm_objective)
+            reserve=1 if search in ("full", "settings") and (remaining - brim_slots)>=3 else 0
+            planned=plan_variants(
+                anchor.metrics,
+                search,
+                max(0, remaining - brim_slots),
+                lock_z=lock_z,
+                objective=norm_objective,
+                item_rankings=item_rankings,
+                multi_plate_plan=multi_plate_plan,
+            )
             stage2_tasks = []
             if brim_pair is not None and brim_slots:
                 stage2_tasks.append(brim_pair)
-            for v in planned[:max(0, remaining - brim_slots - reserve)]:
+            planned_prefix = max(0, remaining - brim_slots - reserve)
+            for v in planned[:planned_prefix]:
                 stage2_tasks.append((v, anchor))
             candidates.extend(_evaluate_ordered(lambda pair: evaluate(pair[0], pair[1]), stage2_tasks, workers))
             if reserve and len(candidates)<budget:
-                ams = _has_ams_waste(candidates)
-                supports=[c for c in candidates if c.group=="support" and c.metrics and not c.error]
-                settings=[c for c in candidates if c.group=="settings" and c.metrics and not c.error]
-                if supports and settings:
-                    a=min(supports,key=lambda c: _candidate_score(c, anchor.metrics, norm_objective, has_ams_waste=ams))
-                    b=min(settings,key=lambda c: _candidate_score(c, anchor.metrics, norm_objective, has_ams_waste=ams))
-                    candidates.append(evaluate(Variant("combined-support-settings","combined",overrides={**a.overrides,**b.overrides},review_required=True), anchor))
-                elif len(planned)>max(0, remaining - brim_slots - reserve):
-                    candidates.append(evaluate(planned[max(0, remaining - brim_slots - reserve)], anchor))
+                combo_var = select_combo_variant(
+                    candidates,
+                    anchor,
+                    base,
+                    norm_objective,
+                    warning_policy=policy,
+                    no_supports=no_supports,
+                    max_time=max_time,
+                    max_waste=max_waste,
+                    allow_adhesion_risk=allow_adhesion_risk,
+                )
+                if combo_var is not None:
+                    candidates.append(evaluate(combo_var, anchor))
+                elif len(planned) > planned_prefix:
+                    candidates.append(evaluate(planned[planned_prefix], anchor))
     if _expected_plan is not None:
         checked_plan(include_ranking=False)
     elif _hash(source)!=before:
@@ -914,10 +1420,15 @@ def optimize(
         }
         if base.waste_grams > 0:
             review_alternative["waste_saved_percent"] = round(100 * (base.waste_grams - bm.waste_grams) / base.waste_grams, 2)
-        if best_review.group == "ams":
-            note = ams_variant_note(best_review.orientation)
-            if note:
-                review_alternative["note"] = note
+        if best_review.combo_sources:
+            review_alternative["combo_sources"] = list(best_review.combo_sources)
+        if bm.plate_count > 1:
+            review_alternative["plate_count"] = bm.plate_count
+            if bm.plates:
+                review_alternative["plates"] = [dict(p) for p in bm.plates]
+        note = variant_note(best_review.orientation, best_review.combo_sources, plate_count=bm.plate_count)
+        if note:
+            review_alternative["note"] = note
         if bm.first_layer is not None:
             r_blocked, r_assess = evaluate_adhesion_block(
                 best_review.orientation, bm.first_layer, base_first_layer,
@@ -951,7 +1462,7 @@ def optimize(
             adhesion_blocked = False
             adhesion_risk = None
             adhesion_reasons = []
-        report_candidates.append({
+        cand_entry = {
             **asdict(c),
             "profile_diff": _profile_diff(baseline_profile, c.metrics.profile) if c.metrics and base else {},
             "geometry_verified": c.metrics is not None and not c.error,
@@ -962,11 +1473,20 @@ def optimize(
             "adhesion_risk": adhesion_risk,
             "adhesion_reasons": adhesion_reasons,
             "adhesion_blocked": adhesion_blocked,
-        })
+        }
+        if c.combo_sources:
+            cand_entry["combo_sources"] = list(c.combo_sources)
+        else:
+            cand_entry.pop("combo_sources", None)
+        report_candidates.append(cand_entry)
     report={"schema":3,"baseline_profile":baseline_profile,"baseline_warnings":baseline_warnings,
             "unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),
             "objective":norm_objective,"lock_z":lock_z,"no_supports":no_supports,"max_time":max_time,"max_waste":max_waste,
             "allow_adhesion_risk":allow_adhesion_risk,
+            "allow_non_orthogonal":allow_non_orthogonal,"custom_rotations":custom_rotations,
+            "multi_plate":norm_multi_plate,
+            "printer_profile":norm_printer_profile,"repair":norm_repair,
+            "printer_remap":printer_remap,"mesh_repair":mesh_repair,
             "orientation_ranking":orientation_ranking,
             "warning_policy":policy,"allow_warnings":effective_allow,"allow_tradeoffs":allow_tradeoffs,"search":search,"budget":budget,
             "pareto":pareto(
@@ -1001,12 +1521,13 @@ def _profile_diff(before, after):
             if key not in before or key not in after or before[key] != after[key]}
 
 
-def inspect_source(path: Path) -> dict:
+def inspect_source(path: Path, *, orca_exe: Path | None = None) -> dict:
     path = Path(path)
     _validate_input(path)
     if path.suffix.lower() == ".stl":
+        mesh_health = _compact_mesh_health(inspect_mesh_health(path))
         return {"mode": "stl_preflight", "path": str(path), "size_bytes": path.stat().st_size,
-                "triangles": binary_stl_triangle_count(path)}
+                "triangles": binary_stl_triangle_count(path), "mesh_health": mesh_health}
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         sliced = any(re.fullmatch(r"Metadata/plate_\d+\.(gcode|statistics\.json)", name) for name in names)
@@ -1022,10 +1543,43 @@ def inspect_source(path: Path) -> dict:
         return {"mode": "sliced", "path": str(path), "metrics": asdict(read_metrics(path))}
     cfg = project_config(path)
     objects = inspect_geometry(path)["objects"]
-    return {"mode": "project_preflight", "path": str(path), "printer_model": cfg["printer_model"],
-            "filament_type": cfg["filament_type"], "filament_colour": cfg.get("filament_colour"),
-            "object_count": len(objects), "triangles": sum(obj["triangles"] for obj in objects),
-            "has_post_process": False}
+    mesh_health = _compact_mesh_health(inspect_mesh_health(path))
+    result = {
+        "mode": "project_preflight",
+        "path": str(path),
+        "printer_model": cfg["printer_model"],
+        "printer_settings_id": cfg.get("printer_settings_id"),
+        "filament_type": cfg["filament_type"],
+        "filament_colour": cfg.get("filament_colour"),
+        "object_count": len(objects),
+        "triangles": sum(obj["triangles"] for obj in objects),
+        "has_post_process": False,
+        "mesh_health": mesh_health,
+    }
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if "Metadata/model_settings.config" in archive.namelist():
+                ms_raw = _read(archive, "Metadata/model_settings.config")
+                if b"<!DOCTYPE" not in ms_raw.upper() and b"<!ENTITY" not in ms_raw.upper():
+                    plate_els = ET.fromstring(ms_raw).findall("plate")
+                    if len(plate_els) >= 2:
+                        result["plate_count"] = len(plate_els)
+    except Exception:
+        pass
+    try:
+        from .doctor import locate_engine
+        exe = Path(orca_exe) if orca_exe is not None else locate_engine()
+    except FileNotFoundError:
+        exe = None
+    if exe is not None and exe.is_file():
+        try:
+            sup = check_project_printer_support(path, orca_exe=exe)
+            result["printer_supported_locally"] = bool(sup["printer_supported_locally"])
+            if sup["compatibility_issues"]:
+                result["printer_compatibility_issues"] = list(sup["compatibility_issues"])
+        except Exception:
+            pass
+    return result
 
 
 def verify_target(target: Path, source: Path | None = None, *, check_report_source=True) -> dict:

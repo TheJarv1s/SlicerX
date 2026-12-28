@@ -74,6 +74,10 @@ def compact_metrics(metrics: dict) -> dict:
             out["triangles"] = total
     if isinstance(metrics.get("first_layer"), dict):
         out["first_layer"] = metrics["first_layer"]
+    if metrics.get("plate_count", 1) > 1:
+        out["plate_count"] = metrics["plate_count"]
+        if metrics.get("plates"):
+            out["plates"] = list(metrics["plates"])
     if "error" in metrics and metrics["error"] is not None:
         out["error"] = metrics["error"]
     return out
@@ -120,6 +124,18 @@ def _compact_candidate(candidate: dict) -> dict:
         entry["adhesion_reasons"] = list(candidate["adhesion_reasons"])
     if candidate.get("adhesion_blocked"):
         entry["adhesion_blocked"] = True
+    if candidate.get("combo_sources"):
+        entry["combo_sources"] = list(candidate["combo_sources"])
+    pc = candidate.get("plate_count")
+    if pc is None and isinstance(m, dict):
+        pc = m.get("plate_count")
+    if isinstance(pc, int) and pc > 1:
+        entry["plate_count"] = pc
+        pls = candidate.get("plates")
+        if pls is None and isinstance(m, dict):
+            pls = m.get("plates")
+        if pls:
+            entry["plates"] = list(pls)
     return entry
 
 
@@ -178,6 +194,9 @@ def compact_report(report: dict) -> dict:
                 "waste_saved_percent",
                 "changes",
                 "note",
+                "combo_sources",
+                "plate_count",
+                "plates",
                 "sliced_3mf",
                 "vs_baseline",
                 "vs_winner",
@@ -193,9 +212,33 @@ def compact_report(report: dict) -> dict:
         out["warning_policy"] = report["warning_policy"]
     if "objective" in report:
         out["objective"] = report["objective"]
-    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk"):
+    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "allow_non_orthogonal", "multi_plate", "printer_profile", "repair"):
         if c_key in report:
             out[c_key] = report[c_key]
+    if isinstance(report.get("custom_rotations"), dict) and report["custom_rotations"]:
+        out["custom_rotations"] = report["custom_rotations"]
+    if isinstance(report.get("printer_remap"), dict):
+        out["printer_remap"] = report["printer_remap"]
+    if isinstance(report.get("mesh_repair"), dict):
+        mr = report["mesh_repair"]
+        compact_mr = {
+            k: mr[k]
+            for k in ("mode", "applied", "rolled_back", "reason", "steps", "aabb_delta_mm")
+            if k in mr and mr[k] is not None
+        }
+        if isinstance(mr.get("before"), dict):
+            compact_mr["before"] = {
+                k: mr["before"].get(k)
+                for k in ("triangles", "open_edges", "non_manifold_edges", "inconsistent_winding_edges", "is_watertight", "skipped_large_mesh")
+                if k in mr["before"]
+            }
+        if isinstance(mr.get("after"), dict):
+            compact_mr["after"] = {
+                k: mr["after"].get(k)
+                for k in ("triangles", "open_edges", "non_manifold_edges", "inconsistent_winding_edges", "is_watertight")
+                if k in mr["after"]
+            }
+        out["mesh_repair"] = compact_mr
     if isinstance(report.get("orientation_ranking"), dict):
         out["orientation_ranking"] = report["orientation_ranking"]
     if "baseline_warnings" in report:
@@ -347,6 +390,35 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         lines.append(f"constraints: {', '.join(active_constraints)}")
     if report.get("allow_adhesion_risk"):
         lines.append("allow_adhesion_risk: true")
+    if report.get("allow_non_orthogonal") is False:
+        lines.append("allow_non_orthogonal: false")
+    if report.get("multi_plate") == "off":
+        lines.append("multi_plate: off")
+    cr = report.get("custom_rotations")
+    if isinstance(cr, dict) and cr:
+        lines.append(f"custom_rotations: {', '.join(cr.keys())}")
+    pr = report.get("printer_remap")
+    if isinstance(pr, dict):
+        if pr.get("applied"):
+            bed = pr.get("bed_size_mm")
+            bed_s = f" bed={bed[0]:g}x{bed[1]:g}x{bed[2]:g}mm" if isinstance(bed, list) and len(bed) >= 3 else ""
+            lines.append(f"printer_remap: {pr.get('from_printer')} -> {pr.get('to_printer')}{bed_s} ({pr.get('reason')})")
+        elif pr.get("reason"):
+            lines.append(f"printer_remap: none ({pr.get('reason')})")
+    mr = report.get("mesh_repair")
+    if isinstance(mr, dict):
+        if mr.get("applied"):
+            b = mr.get("before") or {}
+            a = mr.get("after") or {}
+            lines.append(
+                f"mesh_repair: applied (mode={mr.get('mode')}, open={b.get('open_edges')}->{a.get('open_edges')}, "
+                f"winding={b.get('inconsistent_winding_edges')}->{a.get('inconsistent_winding_edges')}, "
+                f"aabb_delta={mr.get('aabb_delta_mm')}mm)"
+            )
+        elif mr.get("rolled_back"):
+            lines.append(f"mesh_repair: rolled_back ({mr.get('reason')})")
+        elif mr.get("reason") and mr.get("mode") != "auto":
+            lines.append(f"mesh_repair: none (mode={mr.get('mode')}, {mr.get('reason')})")
     baseline_warnings = report.get("baseline_warnings")
     if isinstance(baseline_warnings, list) and baseline_warnings:
         lines.append(f"baseline_warnings: {'; '.join(str(w) for w in baseline_warnings)}")
@@ -375,6 +447,10 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
             segments.append(f"diff: {diff_str}")
         if alt.get("adhesion_risk") in ("medium", "high"):
             segments.append(f"adhesion: {alt['adhesion_risk']}")
+        if alt.get("combo_sources"):
+            segments.append("sources: " + " + ".join(str(s) for s in alt["combo_sources"]))
+        if alt.get("plate_count") and alt["plate_count"] > 1:
+            segments.append(f"plates={alt['plate_count']}")
         if alt.get("note"):
             segments.append(f"note: {alt['note']}")
         segments.append(f"export: slicerx export-candidate <run_dir> {alt_name}")
@@ -430,8 +506,15 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
                 a_text = f"adhesion_blocked: {c.get('adhesion_risk') or 'high'}"
                 status = a_text if status == "ok" else f"{status}; {a_text}"
             elif c.get("adhesion_risk") in ("medium", "high"):
-                a_text = f"adhesion: {c['adhesion_risk']}"
+                reasons = c.get("adhesion_reasons") or []
+                if c.get("adhesion_risk") == "medium" and reasons and all(str(r).startswith("support_cradled") for r in reasons):
+                    a_text = "adhesion: medium (support_cradled)"
+                else:
+                    a_text = f"adhesion: {c['adhesion_risk']}"
                 status = a_text if status == "ok" else f"{status}; {a_text}"
+            pc = c.get("plate_count") or (m.get("plate_count") if isinstance(m, dict) else 1) or 1
+            if pc > 1:
+                status = f"plates={pc}" if status == "ok" else f"plates={pc}; {status}"
             row = ",".join([
                 _cell(name),
                 _cell(group),
@@ -457,7 +540,10 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
     handled = {
         "status", "winner", "objective", "warning_policy", "baseline_warnings", "saved", "pareto",
         "review_alternative", "artifacts", "candidates", "unverified", "error",
-        "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "orientation_ranking",
+        "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk",
+        "allow_non_orthogonal", "custom_rotations", "orientation_ranking",
+        "multi_plate",
+        "printer_profile", "repair", "printer_remap", "mesh_repair",
     }
     for key, value in report.items():
         if key not in handled:
@@ -537,6 +623,11 @@ def render_output(data: dict, fmt: str = "toon", full: bool = False) -> str:
                         lines.append(f"  {_cell(chk)}")
             elif key == "orientation_ranking" and isinstance(value, dict):
                 _render_orientation_ranking_toon(lines, value)
+            elif key == "custom_rotations" and isinstance(value, dict):
+                if value:
+                    lines.append(f"custom_rotations: {', '.join(value.keys())}")
+                else:
+                    lines.append("custom_rotations: {}")
             else:
                 _render_block(lines, key, value)
 

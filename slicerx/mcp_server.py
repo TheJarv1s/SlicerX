@@ -30,6 +30,10 @@ def build_server(jobs) -> FastMCP:
         max_time: float | None = None,
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
+        allow_non_orthogonal: bool = True,
+        multi_plate: str = "auto",
+        printer_profile: str | None = None,
+        repair: str = "auto",
     ) -> dict:
         """Start offline slicing and orientation comparison. Paths are workspace-relative. Never sends a print job."""
         result = jobs.submit(
@@ -52,6 +56,10 @@ def build_server(jobs) -> FastMCP:
             max_time=max_time,
             max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
+            allow_non_orthogonal=allow_non_orthogonal,
+            multi_plate=multi_plate,
+            printer_profile=printer_profile,
+            repair=repair,
         )
         return compact_job(result) if isinstance(result.get("report"), dict) else result
 
@@ -91,6 +99,10 @@ def build_server(jobs) -> FastMCP:
         max_time: float | None = None,
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
+        allow_non_orthogonal: bool = True,
+        multi_plate: str = "auto",
+        printer_profile: str | None = None,
+        repair: str = "auto",
     ) -> dict:
         """Validate workspace inputs and plan candidate slices without executing OrcaSlicer."""
         return jobs.plan(
@@ -111,6 +123,10 @@ def build_server(jobs) -> FastMCP:
             max_time=max_time,
             max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
+            allow_non_orthogonal=allow_non_orthogonal,
+            multi_plate=multi_plate,
+            printer_profile=printer_profile,
+            repair=repair,
         )
 
     @server.tool()
