@@ -27,6 +27,41 @@ Actual OrcaSlicer Preview screenshots after two new GUI slices of separate test 
 
 **24.0% less filament (23.97%) and 15.3% less estimated time (15.34%)** in both OrcaSlicer 2.5.4 CLI and GUI with the matching Bambu P1S vendor preset (`62669.7 s -> 53053.4 s`, `444.00 g -> 337.58 g`). Earlier generic-mode GUI preview without the matching vendor preset reported `18h 43m -> 17h 38m` (**−5.8% time**, same **−24.0% material**); see [project round-trip compatibility](docs/project-roundtrip.md) and [complete CLI and GUI benchmark](docs/benchmark-castle.md). A separate CLI run at 0.20 mm using tree supports saved 22.9% material. These remain analytical estimates, not physical measurements. Review the stock printer profile and all warnings before printing.
 
+## Live OrcaSlicer 2.5.5 Preview Benchmarks (Before / After)
+
+Actual OrcaSlicer 2.5.5 Preview captures (`Before` top, `After` bottom) showing sliced toolpaths, supports, prime towers and native slicer statistics at full panel width.
+
+| Case | Printer / Objective | Before (`original`) | After (candidate) | Time | Total filament | Key delta |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| **Knitted Duck** | P1S · `low-waste` | `5h 21m`, `88.8 g`, `113` changes | `x90` (winner): `3h 54m`, `65.4 g`, `65` changes | **−26.9%** | **−26.3%** | AMS waste `50.9 → 24.0 g` (**−52.8%**); `ams-flush-multiplier` (`review_alternative`): `3h 50m` (−28.2%), `62.1 g` (−30.1%) |
+| **AMS.3mf** | A1 · `low-waste` | `14h 10m`, `215.5 g`, `380` changes | `combo-flush-multiplier+flush-support` (`review_alternative`): `12h 25m`, `163.4 g`, `341` changes | **−12.4%** | **−24.2%** | AMS waste `158.7 → 102.4 g` (**−35.5%**, `flush_multiplier: 0.8`, `flush_into_support: 1`) |
+| **Quadrapod** | P1S · `balanced` | `1h 29m`, `24.4 g`, `normal(auto)`, `0.20 mm` | `combo-support-tree+layer-024` (`review_alternative`): `0h 52m`, `10.4 g`, `tree(auto)`, `0.24 mm` | **−41.7%** | **−57.6%** | Supports `21.5 → 7.4 g` (**−65.7%**, single-color) |
+| **Multi-Plate Split**\* | P1S · `low-waste` | `4h 57m`, `48.9 g`, `176` changes, `1` plate | `multi-plate-split` (`review_required`): `0h 42m`, `16.3 g`, `0` changes, `2` plates | **−86.0%** | **−66.6%** | AMS waste `32.4 → 0.0 g` (**−100.0%**); Plate 1 `0h 18m` / `9.0 g`, Plate 2 `0h 23m` / `7.4 g` |
+
+> \* **Note on Multi-Plate Split:** this is a controlled 2-object multicolor test scene demonstrating automatic splitting across 2 plates (`--multi-plate auto`, `review_required`).
+
+### Quadrapod (`combo-support-tree+layer-024`)
+
+![Quadrapod before and after in OrcaSlicer 2.5.5 Preview](docs/assets/v05-quadrapod-orca-gui.jpg)
+
+### Knitted Duck (`x90` winner)
+
+![Knitted Duck before and after in OrcaSlicer 2.5.5 Preview](docs/assets/v05-knitted-duck-orca-gui.jpg)
+
+<details>
+<summary>AMS.3mf — <code>combo-flush-multiplier+flush-support</code> (Bambu Lab A1, AMS waste −35.5%)</summary>
+
+![AMS.3mf before and after in OrcaSlicer 2.5.5 Preview](docs/assets/v05-ams-combo-orca-gui.jpg)
+
+</details>
+
+<details>
+<summary>Multi-Plate Split — controlled 2-object AMS scene (<code>--multi-plate auto</code>, <code>review_required</code>, 2 plates)</summary>
+
+![Multi-Plate Split before and after in OrcaSlicer 2.5.5 Preview](docs/assets/v05-multi-plate-split-orca-gui.jpg)
+
+</details>
+
 ## Interfaces
 
 | Interface | Best for |

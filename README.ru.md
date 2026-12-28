@@ -27,6 +27,41 @@
 
 **−24,0% пластика (23,97%) и −15,3% расчётного времени (15,34%)** в CLI и GUI OrcaSlicer 2.5.4 с корректным пресетом вендора Bambu P1S (`62669,7 с → 53053,4 с`, `444,00 г → 337,58 г`). Предыдущий просмотр в GUI в generic-режиме без пресета вендора показывал `18 ч 43 мин → 17 ч 38 мин` (**−5,8% времени**, те же **−24,0% пластика**); подробности в [отчёте о совместимости 3MF](docs/project-roundtrip.md) и [полном эксперименте CLI и GUI](docs/benchmark-castle.md). Отдельная CLI-нарезка с деревьями при слое 0,20 мм экономит 22,9% пластика. Это оценки слайсера, не физический замер. Перед печатью проверьте штатный профиль принтера и предупреждения.
 
+## Живые прогоны в OrcaSlicer 2.5.5 (До / После)
+
+Реальные скриншоты интерфейса OrcaSlicer 2.5.5 в режиме **Просмотр нарезки** (сверху — `БЫЛО`, снизу — `СТАЛО`) с видимыми траекториями, поддержками, башней продувки и полной шириной родной панели статистики.
+
+| Кейс | Принтер / режим | Было (`original`) | Стало (кандидат) | Время | Весь пластик | Ключевой эффект |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| **Knitted Duck** | P1S · `low-waste` | `5ч 21м`, `88.8 г`, `113` смен | `x90` (winner): `3ч 54м`, `65.4 г`, `65` смен | **−26.9%** | **−26.3%** | Отходы AMS `50.9 → 24.0 г` (**−52.8%**); `ams-flush-multiplier` (`review_alternative`): `3ч 50м` (−28.2%), `62.1 г` (−30.1%) |
+| **AMS.3mf** | A1 · `low-waste` | `14ч 10м`, `215.5 г`, `380` смен | `combo-flush-multiplier+flush-support` (`review_alternative`): `12ч 25м`, `163.4 г`, `341` смена | **−12.4%** | **−24.2%** | Отходы AMS `158.7 → 102.4 г` (**−35.5%**, `flush_multiplier: 0.8`, `flush_into_support: 1`) |
+| **Quadrapod** | P1S · `balanced` | `1ч 29м`, `24.4 г`, `normal(auto)`, `0.20 мм` | `combo-support-tree+layer-024` (`review_alternative`): `0ч 52м`, `10.4 г`, `tree(auto)`, `0.24 мм` | **−41.7%** | **−57.6%** | Поддержки `21.5 → 7.4 г` (**−65.7%**, одноцветная деталь) |
+| **Multi-Plate Split**\* | P1S · `low-waste` | `4ч 57м`, `48.9 г`, `176` смен, `1` стол | `multi-plate-split` (`review_required`): `0ч 42м`, `16.3 г`, `0` смен, `2` стола | **−86.0%** | **−66.6%** | Отходы AMS `32.4 → 0.0 г` (**−100.0%**); Стол 1 `0ч 18м` / `9.0 г`, Стол 2 `0ч 23м` / `7.4 г` |
+
+> \* **Примечание по Multi-Plate Split:** это контрольная 2-объектная разноцветная сцена, демонстрирующая автоматическое разделение на 2 стола (`--multi-plate auto`, `review_required`).
+
+### Quadrapod (`combo-support-tree+layer-024`)
+
+![Quadrapod до и после в OrcaSlicer 2.5.5 Preview](docs/assets/v05-quadrapod-orca-gui.jpg)
+
+### Knitted Duck (`x90` winner)
+
+![Knitted Duck до и после в OrcaSlicer 2.5.5 Preview](docs/assets/v05-knitted-duck-orca-gui.jpg)
+
+<details>
+<summary>AMS.3mf — <code>combo-flush-multiplier+flush-support</code> (Bambu Lab A1, отходы AMS −35.5%)</summary>
+
+![AMS.3mf до и после в OrcaSlicer 2.5.5 Preview](docs/assets/v05-ams-combo-orca-gui.jpg)
+
+</details>
+
+<details>
+<summary>Multi-Plate Split — контрольная 2-объектная AMS-сцена (<code>--multi-plate auto</code>, <code>review_required</code>, 2 стола)</summary>
+
+![Multi-Plate Split до и после в OrcaSlicer 2.5.5 Preview](docs/assets/v05-multi-plate-split-orca-gui.jpg)
+
+</details>
+
 ## Что умеет
 
 - Сравнивать ориентации целой детали, плоское авторазмещение и повороты отдельных объектов с сохранением взаимного расположения цветных компонентов.
