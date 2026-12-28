@@ -193,9 +193,11 @@ def compact_report(report: dict) -> dict:
         out["warning_policy"] = report["warning_policy"]
     if "objective" in report:
         out["objective"] = report["objective"]
-    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "printer_profile", "repair"):
+    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "allow_non_orthogonal", "printer_profile", "repair"):
         if c_key in report:
             out[c_key] = report[c_key]
+    if isinstance(report.get("custom_rotations"), dict) and report["custom_rotations"]:
+        out["custom_rotations"] = report["custom_rotations"]
     if isinstance(report.get("printer_remap"), dict):
         out["printer_remap"] = report["printer_remap"]
     if isinstance(report.get("mesh_repair"), dict):
@@ -369,6 +371,11 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         lines.append(f"constraints: {', '.join(active_constraints)}")
     if report.get("allow_adhesion_risk"):
         lines.append("allow_adhesion_risk: true")
+    if report.get("allow_non_orthogonal") is False:
+        lines.append("allow_non_orthogonal: false")
+    cr = report.get("custom_rotations")
+    if isinstance(cr, dict) and cr:
+        lines.append(f"custom_rotations: {', '.join(cr.keys())}")
     pr = report.get("printer_remap")
     if isinstance(pr, dict):
         if pr.get("applied"):
@@ -474,7 +481,11 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
                 a_text = f"adhesion_blocked: {c.get('adhesion_risk') or 'high'}"
                 status = a_text if status == "ok" else f"{status}; {a_text}"
             elif c.get("adhesion_risk") in ("medium", "high"):
-                a_text = f"adhesion: {c['adhesion_risk']}"
+                reasons = c.get("adhesion_reasons") or []
+                if c.get("adhesion_risk") == "medium" and reasons and all(str(r).startswith("support_cradled") for r in reasons):
+                    a_text = "adhesion: medium (support_cradled)"
+                else:
+                    a_text = f"adhesion: {c['adhesion_risk']}"
                 status = a_text if status == "ok" else f"{status}; {a_text}"
             row = ",".join([
                 _cell(name),
@@ -501,7 +512,8 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
     handled = {
         "status", "winner", "objective", "warning_policy", "baseline_warnings", "saved", "pareto",
         "review_alternative", "artifacts", "candidates", "unverified", "error",
-        "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "orientation_ranking",
+        "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk",
+        "allow_non_orthogonal", "custom_rotations", "orientation_ranking",
         "printer_profile", "repair", "printer_remap", "mesh_repair",
     }
     for key, value in report.items():
@@ -582,6 +594,11 @@ def render_output(data: dict, fmt: str = "toon", full: bool = False) -> str:
                         lines.append(f"  {_cell(chk)}")
             elif key == "orientation_ranking" and isinstance(value, dict):
                 _render_orientation_ranking_toon(lines, value)
+            elif key == "custom_rotations" and isinstance(value, dict):
+                if value:
+                    lines.append(f"custom_rotations: {', '.join(value.keys())}")
+                else:
+                    lines.append("custom_rotations: {}")
             else:
                 _render_block(lines, key, value)
 

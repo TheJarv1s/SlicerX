@@ -164,10 +164,14 @@ def validate_variant(base,actual,variant):
         if not same_item_dimensions(base.geometry,actual.geometry,orientations,allow_inplane_rotation=True):
             raise SliceError("Per-object rotation changed expected dimensions")
 
-def adhesion_brim_variant(base) -> Variant | None:
+def adhesion_brim_variant(base, baseline_first_layer: dict | None = None) -> Variant | None:
     """Return the automatic adhesion-brim rescue variant when applicable."""
+    from .adhesion import needs_adhesion_brim
+
     fl = getattr(base, "first_layer", None)
     if not isinstance(fl, dict) or fl.get("has_brim"):
+        return None
+    if fl.get("support_cradled") and not needs_adhesion_brim(fl, baseline_first_layer):
         return None
     p = base.profile or {}
     if str(p.get("brim_type")) == "outer_only" and _equal(p.get("brim_width"), "5"):

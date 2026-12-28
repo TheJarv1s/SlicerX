@@ -70,6 +70,67 @@ def _is_inplane_z_rotation(q,tol=1e-3):
     return (abs(c0-1.0)<=tol and abs(c1-1.0)<=tol
             and abs(dot)<=tol and abs(det2-1.0)<=tol)
 
+def _is_identity_mat3(q,tol=1e-3):
+    if len(q)!=9 or not all(math.isfinite(v) for v in q):
+        return False
+    ident=IDENTITY[:9]
+    return all(abs(a-b)<=tol for a,b in zip(q,ident))
+
+def _validate_so3_matrix(m,tol=1e-4):
+    """Validate a 9-element column-major SO(3) rotation matrix (R^T R = I, det = +1)."""
+    if not isinstance(m,(list,tuple)) or len(m)!=9:
+        raise GeometryError("Invalid SO(3) rotation matrix: expected 9 elements")
+    try:
+        vals=tuple(float(v) for v in m)
+    except (TypeError,ValueError) as exc:
+        raise GeometryError("Invalid SO(3) rotation matrix: non-numeric entry") from exc
+    if not all(math.isfinite(v) for v in vals):
+        raise GeometryError("Invalid SO(3) rotation matrix: non-finite entry")
+    # Columns c0=(v0,v1,v2), c1=(v3,v4,v5), c2=(v6,v7,v8)
+    for col in range(3):
+        cx,cy,cz=vals[3*col],vals[3*col+1],vals[3*col+2]
+        if abs(cx*cx+cy*cy+cz*cz-1.0)>tol:
+            raise GeometryError("Invalid SO(3) rotation matrix: non-unit column")
+    for c_a,c_b in ((0,1),(0,2),(1,2)):
+        dot=(vals[3*c_a]*vals[3*c_b]
+             +vals[3*c_a+1]*vals[3*c_b+1]
+             +vals[3*c_a+2]*vals[3*c_b+2])
+        if abs(dot)>tol:
+            raise GeometryError("Invalid SO(3) rotation matrix: non-orthogonal columns")
+    det=_det3(vals)
+    if abs(det-1.0)>tol:
+        raise GeometryError(f"Invalid SO(3) rotation matrix: det={det:.6f} != +1")
+    return vals
+
+def _rotation_to_down(nx:float,ny:float,nz:float)->tuple[float,...]:
+    """Build exact column-major R in SO(3) via Rodrigues' formula mapping n -> (0, 0, -1)."""
+    mag=math.sqrt(nx*nx+ny*ny+nz*nz)
+    if mag<=1e-12:
+        raise GeometryError("Degenerate normal vector")
+    nx,ny,nz=nx/mag,ny/mag,nz/mag
+    # d = (0, 0, -1), c = n . d = -nz, v = n x d = (-ny, nx, 0), s = ||v||
+    c=-nz
+    s=math.hypot(nx,ny)
+    if s<=1e-12:
+        if c>0.0:
+            return IDENTITY[:9]
+        return ROTATIONS["x180"][:9]
+    kx=-ny/s
+    ky=nx/s
+    one_minus_c=1.0-c
+    # R = I + s K + (1 - c) K^2 where k = (kx, ky, 0)
+    r00=1.0-one_minus_c*ky*ky
+    r01=one_minus_c*kx*ky
+    r02=nx
+    r10=r01
+    r11=1.0-one_minus_c*kx*kx
+    r12=ny
+    r20=-nx
+    r21=-ny
+    r22=-nz
+    # Column-major 9-tuple: (R00, R10, R20, R01, R11, R21, R02, R12, R22)
+    return (r00,r10,r20,r01,r11,r21,r02,r12,r22)
+
 def _symmetric_eigenvalues(c00,c11,c22,c01,c02,c12):
     p1=c01*c01+c02*c02+c12*c12
     if p1<=1e-24:
@@ -193,6 +254,7 @@ def inspect_geometry(path:Path, *, require_on_bed:bool=True):
         raise GeometryError(f"Cannot validate candidate geometry: {e}") from e
 
 ORIENTATION_ORDER = ("original", "x90", "x-90", "y90", "y-90", "x180")
+CUSTOM_ORIENTATIONS = ("face-1", "face-2")
 ROTATIONS = {
     "original": IDENTITY,
     "x90": (1,0,0,0,0,1,0,-1,0,0,0,0),
@@ -205,6 +267,11 @@ ROTATIONS = {
 COS45_EPS = math.cos(math.radians(45.0)) + 1e-6
 BOTTOM_DOT = 0.95
 BOTTOM_TOL_MM = 0.3
+_COS_CARDINAL_EXCLUDE = math.cos(math.radians(10.0))
+_COS_CLUSTER_MERGE = math.cos(math.radians(6.0))
+_COS_CLUSTER_SEPARATE = math.cos(math.radians(15.0))
+_NON_ORTHO_QUANT = 14
+_MAX_NON_ORTHO_FACES = 2
 _OBJ_ALIAS = {"time": "fast", "material": "cheap", "waste": "low-waste"}
 COLOR_SLICE_STEP_MM = 0.4
 _VERT_RE = re.compile(rb'x="([^"]+)"\s+y="([^"]+)"\s+z="([^"]+)"')
@@ -268,6 +335,7 @@ def _fallback_ranking(norm_objective: str, elapsed_ms: float) -> dict:
         "sampled_triangles": 0,
         "elapsed_ms": round(elapsed_ms, 1),
         "recommended_order": list(ORIENTATION_ORDER),
+        "custom_rotations": {},
         "orientations": [
             {
                 "orientation": name,
@@ -284,8 +352,11 @@ def _fallback_ranking(norm_objective: str, elapsed_ms: float) -> dict:
     }
 
 
-def _accumulate_item_triangles(tri_iter, bounds, bottom, overhang):
+def _accumulate_item_triangles(tri_iter, bounds, bottom, overhang, non_ortho_bins=None):
     """Single-pass accumulation for all 6 cardinal orientations on one item.
+
+    Optionally bins non-orthogonal triangle normals (>10 deg from cardinal axes)
+    by area in the same pass for external planar support detection.
 
     tri_iter yields (x0,y0,z0, x1,y1,z1, x2,y2,z2, scale).
     bounds is (xmin, ymin, zmin, xmax, ymax, zmax).
@@ -302,6 +373,8 @@ def _accumulate_item_triangles(tri_iter, bounds, bottom, overhang):
     sqrt = math.sqrt
     cos45 = COS45_EPS
     bdot = BOTTOM_DOT
+    cos_excl = _COS_CARDINAL_EXCLUDE
+    quant = _NON_ORTHO_QUANT
 
     for x0, y0, z0, x1, y1, z1, x2, y2, z2, scale in tri_iter:
         ux, uy, uz = x1 - x0, y1 - y0, z1 - z0
@@ -318,6 +391,17 @@ def _accumulate_item_triangles(tri_iter, bounds, bottom, overhang):
         nx *= inv
         ny *= inv
         nz *= inv
+
+        if non_ortho_bins is not None and max(abs(nx), abs(ny), abs(nz)) < cos_excl:
+            key = (round(nx * quant), round(ny * quant), round(nz * quant))
+            acc = non_ortho_bins.get(key)
+            if acc is None:
+                non_ortho_bins[key] = [area, area * nx, area * ny, area * nz]
+            else:
+                acc[0] += area
+                acc[1] += area * nx
+                acc[2] += area * ny
+                acc[3] += area * nz
 
         # 0: original (down = -Z, bed at zmin)
         if -nz > cos45:
@@ -454,8 +538,190 @@ def _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget):
     return vs, tris, paints, nt
 
 
-def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_tris: int = 40000) -> dict:
-    """Fast deterministic single-pass pre-ranker over the 6 cardinal orientations.
+def _cluster_non_orthogonal_normals(
+    non_ortho_bins: dict[tuple[int, int, int], list[float]],
+    total_area: float,
+) -> list[tuple[float, float, float]]:
+    """Cluster binned non-orthogonal normals and return up to 6 well-separated unit normals."""
+    if not non_ortho_bins or total_area <= 1e-12:
+        return []
+    top_bins = sorted(
+        non_ortho_bins.items(),
+        key=lambda kv: (-kv[1][0], kv[0]),
+    )[:32]
+    clusters: list[list[float]] = []
+    for _key, (area, sx, sy, sz) in top_bins:
+        mag = math.sqrt(sx * sx + sy * sy + sz * sz)
+        if mag <= 1e-12:
+            continue
+        ux, uy, uz = sx / mag, sy / mag, sz / mag
+        merged = False
+        for cl in clusters:
+            if ux * cl[4] + uy * cl[5] + uz * cl[6] >= _COS_CLUSTER_MERGE:
+                cl[0] += area
+                cl[1] += sx
+                cl[2] += sy
+                cl[3] += sz
+                cm = math.sqrt(cl[1] * cl[1] + cl[2] * cl[2] + cl[3] * cl[3])
+                if cm > 1e-12:
+                    cl[4], cl[5], cl[6] = cl[1] / cm, cl[2] / cm, cl[3] / cm
+                merged = True
+                break
+        if not merged:
+            clusters.append([area, sx, sy, sz, ux, uy, uz])
+
+    clusters.sort(key=lambda c: (-c[0], round(c[4], 6), round(c[5], 6), round(c[6], 6)))
+    min_cluster_area = max(25.0, 0.01 * total_area)
+    chosen: list[tuple[float, float, float]] = []
+    for cl in clusters:
+        if cl[0] < min_cluster_area:
+            break
+        ux, uy, uz = cl[4], cl[5], cl[6]
+        if max(abs(ux), abs(uy), abs(uz)) >= _COS_CARDINAL_EXCLUDE:
+            continue
+        if any(ux * c[0] + uy * c[1] + uz * c[2] >= _COS_CLUSTER_SEPARATE for c in chosen):
+            continue
+        chosen.append((ux, uy, uz))
+        if len(chosen) >= 6:
+            break
+    return chosen
+
+
+def _evaluate_non_orthogonal_stl(stl_tris, ux: float, uy: float, uz: float):
+    rot9 = _rotation_to_down(ux, uy, uz)
+    r00, r10, r20, r01, r11, r21, r02, r12, r22 = rot9
+    rxmin = rymin = rzmin = float("inf")
+    rxmax = rymax = rzmax = -float("inf")
+    for x0, y0, z0, x1, y1, z1, x2, y2, z2, _scale in stl_tris:
+        for px, py, pz in ((x0, y0, z0), (x1, y1, z1), (x2, y2, z2)):
+            rx = px * r00 + py * r01 + pz * r02
+            ry = px * r10 + py * r11 + pz * r12
+            rz = px * r20 + py * r21 + pz * r22
+            if rx < rxmin: rxmin = rx
+            if rx > rxmax: rxmax = rx
+            if ry < rymin: rymin = ry
+            if ry > rymax: rymax = ry
+            if rz < rzmin: rzmin = rz
+            if rz > rzmax: rzmax = rz
+    xy_area = max(1e-6, rxmax - rxmin) * max(1e-6, rymax - rymin)
+    z_height = max(1e-6, rzmax - rzmin)
+    zmin_t = rzmin + BOTTOM_TOL_MM
+    cand_bottom = 0.0
+    cand_overhang = 0.0
+    sqrt = math.sqrt
+    cos45 = COS45_EPS
+    bdot = BOTTOM_DOT
+    for x0, y0, z0, x1, y1, z1, x2, y2, z2, scale in stl_tris:
+        ex, ey, ez = x1 - x0, y1 - y0, z1 - z0
+        fx, fy, fz = x2 - x0, y2 - y0, z2 - z0
+        nx = ey * fz - ez * fy
+        ny = ez * fx - ex * fz
+        nz = ex * fy - ey * fx
+        mag = sqrt(nx * nx + ny * ny + nz * nz)
+        if mag <= 1e-12:
+            continue
+        down_dot = (nx * ux + ny * uy + nz * uz) / mag
+        if down_dot > cos45:
+            area = 0.5 * mag * scale
+            rz0 = -(ux * x0 + uy * y0 + uz * z0)
+            rz1 = -(ux * x1 + uy * y1 + uz * z1)
+            rz2 = -(ux * x2 + uy * y2 + uz * z2)
+            if down_dot > bdot and rz0 <= zmin_t and rz1 <= zmin_t and rz2 <= zmin_t:
+                cand_bottom += area
+            elif rz0 > zmin_t or rz1 > zmin_t or rz2 > zmin_t:
+                cand_overhang += area
+    return rot9, cand_bottom, cand_overhang, xy_area, z_height, 0, 0.0
+
+
+def _evaluate_non_orthogonal_3mf(item_data, is_multicolor: bool, ux: float, uy: float, uz: float):
+    rot9 = _rotation_to_down(ux, uy, uz)
+    r00, r10, r20, r01, r11, r21, r02, r12, r22 = rot9
+    xy_area = 0.0
+    z_height = 0.0
+    item_rzmins = []
+    for meshes, _bounds in item_data:
+        rxmin = rymin = rzmin = float("inf")
+        rxmax = rymax = rzmax = -float("inf")
+        for vs, _tris, _scale, _base_cid, _tri_cids in meshes:
+            for px, py, pz in vs:
+                rx = px * r00 + py * r01 + pz * r02
+                ry = px * r10 + py * r11 + pz * r12
+                rz = px * r20 + py * r21 + pz * r22
+                if rx < rxmin: rxmin = rx
+                if rx > rxmax: rxmax = rx
+                if ry < rymin: rymin = ry
+                if ry > rymax: rymax = ry
+                if rz < rzmin: rzmin = rz
+                if rz > rzmax: rzmax = rz
+        xy_area += max(1e-6, rxmax - rxmin) * max(1e-6, rymax - rymin)
+        zh = max(1e-6, rzmax - rzmin)
+        if zh > z_height:
+            z_height = zh
+        item_rzmins.append(rzmin)
+
+    inv_step = 1.0 / COLOR_SLICE_STEP_MM
+    n_bins = max(1, int(math.ceil(z_height * inv_step))) if is_multicolor else 0
+    mc_bins = [0] * n_bins if is_multicolor else None
+
+    cand_bottom = 0.0
+    cand_overhang = 0.0
+    sqrt = math.sqrt
+    cos45 = COS45_EPS
+    bdot = BOTTOM_DOT
+
+    for (meshes, _bounds), rzmin in zip(item_data, item_rzmins):
+        zmin_t = rzmin + BOTTOM_TOL_MM
+        for vs, tris, scale, base_cid, tri_cids in meshes:
+            base_bit = (1 << base_cid) if is_multicolor else 0
+            for idx_t, (i0, i1, i2) in enumerate(tris):
+                x0, y0, z0 = vs[i0]
+                x1, y1, z1 = vs[i1]
+                x2, y2, z2 = vs[i2]
+                rz0 = -(ux * x0 + uy * y0 + uz * z0)
+                rz1 = -(ux * x1 + uy * y1 + uz * z1)
+                rz2 = -(ux * x2 + uy * y2 + uz * z2)
+                if mc_bins is not None:
+                    bit = (1 << tri_cids[idx_t]) if tri_cids is not None else base_bit
+                    lz = rz0 if rz0 < rz1 else rz1
+                    if rz2 < lz: lz = rz2
+                    hz = rz0 if rz0 > rz1 else rz1
+                    if rz2 > hz: hz = rz2
+                    a = int((lz - rzmin) * inv_step)
+                    b = int((hz - rzmin) * inv_step)
+                    if a < 0: a = 0
+                    if b >= n_bins: b = n_bins - 1
+                    for k in range(a, b + 1):
+                        mc_bins[k] |= bit
+                ex, ey, ez = x1 - x0, y1 - y0, z1 - z0
+                fx, fy, fz = x2 - x0, y2 - y0, z2 - z0
+                nx = ey * fz - ez * fy
+                ny = ez * fx - ex * fz
+                nz = ex * fy - ey * fx
+                mag = sqrt(nx * nx + ny * ny + nz * nz)
+                if mag <= 1e-12:
+                    continue
+                down_dot = (nx * ux + ny * uy + nz * uz) / mag
+                if down_dot > cos45:
+                    area = 0.5 * mag * scale
+                    if down_dot > bdot and rz0 <= zmin_t and rz1 <= zmin_t and rz2 <= zmin_t:
+                        cand_bottom += area
+                    elif rz0 > zmin_t or rz1 > zmin_t or rz2 > zmin_t:
+                        cand_overhang += area
+
+    mc_slices_val = sum(1 for m in mc_bins if m & (m - 1)) if mc_bins is not None else 0
+    mc_ratio_val = (mc_slices_val / max(1, n_bins)) if is_multicolor else 0.0
+    return rot9, cand_bottom, cand_overhang, xy_area, z_height, mc_slices_val, mc_ratio_val
+
+
+def rank_orientations(
+    source: Path,
+    *,
+    objective: str = "balanced",
+    max_sample_tris: int = 40000,
+    allow_non_orthogonal: bool = True,
+) -> dict:
+    """Fast deterministic single-pass pre-ranker over the 6 cardinal orientations
+    plus up to 2 external non-orthogonal planar support faces (face-1, face-2).
 
     Uses R^T @ (0, 0, -1) axis equivalence to evaluate bottom contact area,
     overhang area ratio (> 45 deg), Z height, and footprint ratio without
@@ -468,6 +734,8 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
         raise ValueError(f"Unknown objective: {objective}")
     if type(max_sample_tris) is not int or max_sample_tris < 1:
         raise ValueError("max_sample_tris must be a positive integer")
+    if type(allow_non_orthogonal) is not bool:
+        raise ValueError("allow_non_orthogonal must be a boolean")
 
     ext = source.suffix.lower()
     bottom = [0.0] * 6
@@ -480,6 +748,9 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
     is_multicolor = False
     mc_slices = [0] * 6
     mc_ratios = [0.0] * 6
+    non_ortho_bins: dict[tuple[int, int, int], list[float]] | None = {} if allow_non_orthogonal else None
+    stl_tris = None
+    item_data = None
 
     if ext == ".stl":
         size = source.stat().st_size
@@ -530,7 +801,10 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
             total_triangles = count
             sampled_triangles = len(tris)
             dx, dy, dz = max(1e-6, xmax - xmin), max(1e-6, ymax - ymin), max(1e-6, zmax - zmin)
-            total_area = _accumulate_item_triangles(tris, (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang)
+            total_area = _accumulate_item_triangles(
+                tris, (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang, non_ortho_bins
+            )
+            stl_tris = tris
             xy_areas = [dx * dy, dx * dz, dx * dz, dy * dz, dy * dz, dx * dy]
             z_heights = [dz, dy, dy, dx, dx, dz]
         else:
@@ -576,7 +850,10 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
             total_triangles = nt
             sampled_triangles = len(tris)
             dx, dy, dz = max(1e-6, xmax - xmin), max(1e-6, ymax - ymin), max(1e-6, zmax - zmin)
-            total_area = _accumulate_item_triangles(tris, (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang)
+            total_area = _accumulate_item_triangles(
+                tris, (xmin, ymin, zmin, xmax, ymax, zmax), bottom, overhang, non_ortho_bins
+            )
+            stl_tris = tris
             xy_areas = [dx * dy, dx * dz, dx * dz, dy * dz, dy * dz, dx * dy]
             z_heights = [dz, dy, dy, dx, dx, dz]
     elif ext == ".3mf":
@@ -763,7 +1040,7 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
                                 x2, y2, z2 = vs[i2]
                                 yield (x0, y0, z0, x1, y1, z1, x2, y2, z2, scale)
 
-                total_area += _accumulate_item_triangles(_gen(), bounds, bottom, overhang)
+                total_area += _accumulate_item_triangles(_gen(), bounds, bottom, overhang, non_ortho_bins)
 
             if is_multicolor and bx is not None:
                 mc_x = sum(1 for m in bx if m & (m - 1))
@@ -778,11 +1055,7 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
     if total_triangles == 0 or total_area <= 1e-12:
         return _fallback_ranking(norm_obj, (time.perf_counter() - t0) * 1000.0)
 
-    max_bottom = max(bottom)
-    min_z = min(z_heights) if min(z_heights) > 1e-9 else 1.0
     if is_multicolor:
-        min_mc = min(mc_slices)
-        max_mc = max(mc_slices)
         if norm_obj == "low-waste":
             w_contact, w_fp, w_ov, w_z, w_mc = 0.15, 0.05, 0.20, 0.10, 0.50
         elif norm_obj == "fast":
@@ -790,7 +1063,6 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
         else:
             w_contact, w_fp, w_ov, w_z, w_mc = 0.25, 0.15, 0.25, 0.10, 0.25
     else:
-        min_mc = max_mc = 0
         w_mc = 0.0
         if norm_obj == "low-waste":
             w_contact, w_fp, w_ov, w_z = 0.15, 0.10, 0.25, 0.50
@@ -799,33 +1071,123 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
         else:
             w_contact, w_fp, w_ov, w_z = 0.30, 0.20, 0.35, 0.15
 
-    entries = []
-    for i, name in enumerate(ORIENTATION_ORDER):
-        contact_norm = (bottom[i] / max_bottom) if max_bottom > 1e-9 else 0.0
-        fp_ratio = min(1.0, bottom[i] / max(1e-6, xy_areas[i]))
-        ov_ratio = overhang[i] / max(1e-6, total_area)
-        z_eff = min_z / max(1e-6, z_heights[i])
-        score = (
+    def _compute_score(b_val, xy_val, ov_val, z_val, mc_val, max_b, min_z_v, min_mc_v, max_mc_v):
+        contact_norm = (b_val / max_b) if max_b > 1e-9 else 0.0
+        fp_ratio = min(1.0, b_val / max(1e-6, xy_val))
+        ov_ratio = ov_val / max(1e-6, total_area)
+        z_eff = min_z_v / max(1e-6, z_val)
+        sc = (
             w_contact * contact_norm
             + w_fp * fp_ratio
             + w_ov * (1.0 - min(1.0, ov_ratio * 2.0))
             + w_z * z_eff
         )
         if is_multicolor:
-            mc_eff = 1.0 if max_mc == 0 else (min_mc + 1.0) / (mc_slices[i] + 1.0)
-            score += w_mc * mc_eff
-        entries.append({
+            mc_eff = 1.0 if max_mc_v == 0 else (min_mc_v + 1.0) / (mc_val + 1.0)
+            sc += w_mc * mc_eff
+        return sc, fp_ratio, ov_ratio
+
+    # Evaluate external non-orthogonal planar support faces (up to 2: face-1, face-2)
+    accepted_custom = []
+    if allow_non_orthogonal and non_ortho_bins:
+        cand_normals = _cluster_non_orthogonal_normals(non_ortho_bins, total_area)
+        if cand_normals:
+            card_max_b = max(bottom)
+            card_min_z = min(z_heights) if min(z_heights) > 1e-9 else 1.0
+            card_min_mc = min(mc_slices) if is_multicolor else 0
+            card_max_mc = max(mc_slices) if is_multicolor else 0
+            card_scores = sorted(
+                (
+                    _compute_score(
+                        bottom[i], xy_areas[i], overhang[i], z_heights[i], mc_slices[i],
+                        card_max_b, card_min_z, card_min_mc, card_max_mc,
+                    )[0]
+                    for i in range(6)
+                ),
+                reverse=True,
+            )
+            second_best_card = card_scores[1] if len(card_scores) > 1 else card_scores[0]
+            for ux, uy, uz in cand_normals:
+                if ext == ".stl" and stl_tris is not None:
+                    ev = _evaluate_non_orthogonal_stl(stl_tris, ux, uy, uz)
+                elif ext == ".3mf" and item_data:
+                    ev = _evaluate_non_orthogonal_3mf(item_data, is_multicolor, ux, uy, uz)
+                else:
+                    continue
+                rot9, cb, cov, cxy, cz, cmc, cmcr = ev
+                # Strict external planar support & anti-noise gates
+                if cb < 25.0 or cb < 0.01 * total_area:
+                    continue
+                ref_max_b = max(card_max_b, cb)
+                if cb < 0.05 * ref_max_b:
+                    continue
+                t_max_b = ref_max_b
+                t_min_z = min(card_min_z, cz) if cz > 1e-9 else card_min_z
+                t_min_mc = min(card_min_mc, cmc) if is_multicolor else 0
+                t_max_mc = max(card_max_mc, cmc) if is_multicolor else 0
+                t_score, _, _ = _compute_score(cb, cxy, cov, cz, cmc, t_max_b, t_min_z, t_min_mc, t_max_mc)
+                is_major_face = (
+                    (cb >= 100.0 and cb > 1.25 * bottom[0])
+                    or (cb >= 0.25 * ref_max_b)
+                    or (t_score > second_best_card)
+                )
+                if not is_major_face:
+                    continue
+                accepted_custom.append((t_score, cb, (ux, uy, uz), rot9, cov, cxy, cz, cmc, cmcr))
+
+            accepted_custom.sort(
+                key=lambda item: (-round(item[0], 6), -round(item[1], 4), tuple(round(v, 6) for v in item[2]))
+            )
+            accepted_custom = accepted_custom[:_MAX_NON_ORTHO_FACES]
+
+    all_names = list(ORIENTATION_ORDER)
+    all_bottom = list(bottom)
+    all_overhang = list(overhang)
+    all_xy = list(xy_areas)
+    all_z = list(z_heights)
+    all_mc = list(mc_slices)
+    all_mcr = list(mc_ratios)
+    custom_rotations: dict[str, list[float]] = {}
+    custom_normals: dict[str, list[float]] = {}
+
+    for idx_c, (_ts, cb, normal_v, rot9, cov, cxy, cz, cmc, cmcr) in enumerate(accepted_custom):
+        cname = CUSTOM_ORIENTATIONS[idx_c]
+        all_names.append(cname)
+        all_bottom.append(cb)
+        all_overhang.append(cov)
+        all_xy.append(cxy)
+        all_z.append(cz)
+        all_mc.append(cmc)
+        all_mcr.append(cmcr)
+        custom_rotations[cname] = [round(v, 12) for v in rot9]
+        custom_normals[cname] = [round(v, 6) for v in normal_v]
+
+    max_bottom = max(all_bottom)
+    min_z = min(all_z) if min(all_z) > 1e-9 else 1.0
+    min_mc = min(all_mc) if is_multicolor else 0
+    max_mc = max(all_mc) if is_multicolor else 0
+
+    entries = []
+    for i, name in enumerate(all_names):
+        score, fp_ratio, ov_ratio = _compute_score(
+            all_bottom[i], all_xy[i], all_overhang[i], all_z[i], all_mc[i],
+            max_bottom, min_z, min_mc, max_mc,
+        )
+        entry = {
             "orientation": name,
             "score": round(score, 4),
-            "bottom_contact_area_mm2": round(bottom[i], 2),
+            "bottom_contact_area_mm2": round(all_bottom[i], 2),
             "overhang_area_ratio": round(ov_ratio, 4),
-            "z_height_mm": round(z_heights[i], 2),
+            "z_height_mm": round(all_z[i], 2),
             "footprint_ratio": round(fp_ratio, 4),
-            "multicolor_slices": mc_slices[i],
-            "multicolor_slice_ratio": round(mc_ratios[i], 4),
-        })
+            "multicolor_slices": all_mc[i],
+            "multicolor_slice_ratio": round(all_mcr[i], 4),
+        }
+        if name in custom_normals:
+            entry["normal"] = custom_normals[name]
+        entries.append(entry)
 
-    order_idx = {n: i for i, n in enumerate(ORIENTATION_ORDER)}
+    order_idx = {n: i for i, n in enumerate(all_names)}
     entries.sort(key=lambda e: (-round(e["score"], 6), order_idx[e["orientation"]]))
     recommended_order = ["original", *(e["orientation"] for e in entries if e["orientation"] != "original")]
     return {
@@ -835,6 +1197,7 @@ def rank_orientations(source: Path, *, objective: str = "balanced", max_sample_t
         "sampled_triangles": sampled_triangles,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         "recommended_order": recommended_order,
+        "custom_rotations": custom_rotations,
         "orientations": entries,
     }
 
@@ -898,16 +1261,98 @@ def _compute_item_bounds(z, root, items, selected_indices):
             result[idx]=tuple(bounds)
     return result
 
-def rotate_project(source:Path, destination:Path, orientation:str, item_index:int|None=None, *, item_bounds:list[list[float]]|None=None):
+def _compute_rotated_item_bounds(z, root, items, selected_indices, rot):
+    """Compute exact (orig_bounds, rot_bounds) over actual mesh vertices for arbitrary SO(3) rotation."""
+    if root.find(CORE+"resources") is None:
+        return {}
+    parsed={}
+    verts_cache={}
+    nodes=0
+    def load(name):
+        if name in parsed:return parsed[name]
+        info=z.getinfo(name)
+        if info.file_size>MAX_MODEL_XML: raise GeometryError(f"3MF geometry too large to validate: {name}")
+        raw=z.read(info)
+        if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper(): raise GeometryError("Invalid model XML")
+        r=ET.fromstring(raw)
+        if r.get("unit","millimeter")!="millimeter": raise GeometryError("Only millimeter 3MF models supported")
+        res=r.find(CORE+"resources")
+        if res is None:raise GeometryError("Missing resources")
+        objs={o.get("id"):o for o in res.findall(CORE+"object")}
+        if len(objs)!=len(res.findall(CORE+"object")): raise GeometryError("Duplicate object ID")
+        parsed[name]=objs
+        return objs
+    def get_verts(name,oid,mesh):
+        key=(name,oid)
+        if key in verts_cache:return verts_cache[key]
+        vs=mesh.find(CORE+"vertices")
+        if vs is None:raise GeometryError("Incomplete mesh")
+        vertices=[tuple(float(v.attrib[a]) for a in ("x","y","z")) for v in vs.findall(CORE+"vertex")]
+        if not vertices or not all(math.isfinite(a) for v in vertices for a in v):raise GeometryError("Invalid vertices")
+        verts_cache[key]=vertices
+        return vertices
+    def traverse(name,oid,t,stack,obounds,rbounds):
+        nonlocal nodes
+        nodes+=1
+        if nodes>5000 or len(stack)>40 or (name,oid) in stack:raise GeometryError("Invalid component graph")
+        obj=load(name)[oid]
+        mesh=obj.find(CORE+"mesh")
+        if mesh is not None:
+            for v in get_verts(name,oid,mesh):
+                xyz=_apply(t,v)
+                rxyz=_apply(rot,xyz)
+                for i in range(3):
+                    q=xyz[i]; rq=rxyz[i]
+                    if not math.isfinite(q) or not math.isfinite(rq):raise GeometryError("Invalid transformed vertex")
+                    if q<obounds[i]:obounds[i]=q
+                    if q>obounds[3+i]:obounds[3+i]=q
+                    if rq<rbounds[i]:rbounds[i]=rq
+                    if rq>rbounds[3+i]:rbounds[3+i]=rq
+        else:
+            cs=obj.find(CORE+"components")
+            if cs is None:raise GeometryError("Object has no mesh or components")
+            for c in cs.findall(CORE+"component"):
+                target=c.get(PROD+"path",name)
+                target=target.lstrip("/") if target.startswith("/") else (name if target==name else posixpath.normpath(posixpath.join(posixpath.dirname(name),target)))
+                if not target.startswith("3D/") or ".." in target.split("/"):raise GeometryError("Unsupported component path")
+                traverse(target,c.attrib["objectid"],_compose(_transform(c.get("transform")),t),stack+[(name,oid)],obounds,rbounds)
+    result={}
+    for idx in selected_indices:
+        item=items[idx]
+        obounds=[float("inf")]*3+[-float("inf")]*3
+        rbounds=[float("inf")]*3+[-float("inf")]*3
+        traverse("3D/3dmodel.model",item.attrib["objectid"],_transform(item.get("transform")),[],obounds,rbounds)
+        if all(math.isfinite(v) for v in obounds) and all(math.isfinite(v) for v in rbounds):
+            result[idx]=(tuple(obounds),tuple(rbounds))
+    return result
+
+def rotate_project(
+    source:Path,
+    destination:Path,
+    orientation:str,
+    item_index:int|None=None,
+    *,
+    item_bounds:list[list[float]]|None=None,
+    custom_rotations:dict[str,list[float]|tuple[float,...]]|None=None,
+):
     """Change only the build-instance transforms, never child volume transforms.
 
     Rotate each selected item in place around its XY center and ground it to
     z_min = 0.0 so OrcaSlicer never imports an item entirely below the bed.
+    For non-orthogonal SO(3) rotations, exact z_min and XY bounds are computed
+    from the actual transformed mesh vertices rather than AABB corners.
     Preserve the original XML formatting and namespaces, including extension
     declarations. The Orca CLI will arrange and re-slice this copy.
     """
     import re
-    if orientation not in ROTATIONS:raise GeometryError("Unsupported rigid project rotation")
+    if orientation in ROTATIONS:
+        rot=ROTATIONS[orientation]
+        is_custom=False
+    elif custom_rotations and orientation in custom_rotations:
+        rot=_validate_so3_matrix(custom_rotations[orientation])+(0.0,0.0,0.0)
+        is_custom=True
+    else:
+        raise GeometryError("Unsupported rigid project rotation")
     with zipfile.ZipFile(source) as z, zipfile.ZipFile(destination,"x",compression=zipfile.ZIP_DEFLATED) as out:
         for i in z.infolist():
             if i.filename=="3D/3dmodel.model":
@@ -920,11 +1365,15 @@ def rotate_project(source:Path, destination:Path, orientation:str, item_index:in
                 printable=[idx for idx,it in enumerate(items) if it.get("printable","1") in ("1","true")]
                 if item_index is not None and not 0<=item_index<len(printable):raise GeometryError("Invalid printable item index")
                 selected=set(printable if item_index is None else [printable[item_index]])
-                if item_bounds is not None and len(item_bounds)==len(printable):
-                    bounds_by_item_idx={printable[k]:tuple(item_bounds[k]) for k in range(len(printable)) if printable[k] in selected}
+                if is_custom:
+                    rot_bounds_by_item_idx=_compute_rotated_item_bounds(z,root,items,selected,rot)
+                    bounds_by_item_idx={}
                 else:
-                    bounds_by_item_idx=_compute_item_bounds(z,root,items,selected)
-                rot=ROTATIONS[orientation]
+                    rot_bounds_by_item_idx={}
+                    if item_bounds is not None and len(item_bounds)==len(printable):
+                        bounds_by_item_idx={printable[k]:tuple(item_bounds[k]) for k in range(len(printable)) if printable[k] in selected}
+                    else:
+                        bounds_by_item_idx=_compute_item_bounds(z,root,items,selected)
                 i_tag=-1
                 def replace(m):
                     nonlocal i_tag
@@ -934,7 +1383,13 @@ def rotate_project(source:Path, destination:Path, orientation:str, item_index:in
                     tm=re.search(r'\btransform\s*=\s*(["\'])(.*?)\1',tag,re.S)
                     t_orig=_transform(tm[2] if tm else None)
                     t_rot=_compose(t_orig,rot)
-                    if i_tag in bounds_by_item_idx:
+                    if is_custom and i_tag in rot_bounds_by_item_idx:
+                        (xmin,ymin,_zmin,xmax,ymax,_zmax),(rxmin,rymin,rzmin,rxmax,rymax,_rzmax)=rot_bounds_by_item_idx[i_tag]
+                        dx=(xmin+xmax)*0.5-(rxmin+rxmax)*0.5
+                        dy=(ymin+ymax)*0.5-(rymin+rymax)*0.5
+                        dz=-rzmin
+                        t=t_rot[:9]+(t_rot[9]+dx,t_rot[10]+dy,t_rot[11]+dz)
+                    elif i_tag in bounds_by_item_idx:
                         xmin,ymin,zmin,xmax,ymax,zmax=bounds_by_item_idx[i_tag]
                         corners=[_apply(rot,(x,y,z_v)) for x in (xmin,xmax) for y in (ymin,ymax) for z_v in (zmin,zmax)]
                         rxmin=min(c[0] for c in corners);rxmax=max(c[0] for c in corners)
@@ -990,7 +1445,14 @@ def _det3(m):
             -a01*(a10*a22-a12*a20)
             +a02*(a10*a21-a11*a20))
 
-def same_item_dimensions(base,candidate,orientations,*,allow_inplane_rotation:bool=False):
+def same_item_dimensions(
+    base,
+    candidate,
+    orientations,
+    *,
+    allow_inplane_rotation:bool=False,
+    custom_rotations:dict[str,list[float]|tuple[float,...]]|None=None,
+):
     base_objs=base["objects"];cand_objs=candidate["objects"]
     n=len(base_objs)
     if n!=len(cand_objs) or len(orientations)!=n:
@@ -999,15 +1461,17 @@ def same_item_dimensions(base,candidate,orientations,*,allow_inplane_rotation:bo
     if all("linear_transform" in o for o in base_objs) and all("linear_transform" in o for o in cand_objs):
         if sorted(_det3(o["linear_transform"])>=0 for o in base_objs)!=sorted(_det3(o["linear_transform"])>=0 for o in cand_objs):
             return False
-    exp=[]
-    for o,orient in zip(base_objs,orientations):
-        perm=(0,2,1) if orient in ("x90","x-90") else (2,1,0) if orient in ("y90","y-90") else (0,1,2)
-        exp.append(tuple(round(o["bounds_mm"][3+i]-o["bounds_mm"][i],3) for i in perm))
-    act=[tuple(round(o["bounds_mm"][3+i]-o["bounds_mm"][i],3) for i in range(3)) for o in cand_objs]
-    if all(abs(x-y)<=0.05 for p,q in zip(sorted(exp),sorted(act)) for x,y in zip(p,q)):
-        return True
-    if not allow_inplane_rotation:
-        return False
+    all_cardinal=all(orient in ROTATIONS for orient in orientations)
+    if all_cardinal:
+        exp=[]
+        for o,orient in zip(base_objs,orientations):
+            perm=(0,2,1) if orient in ("x90","x-90") else (2,1,0) if orient in ("y90","y-90") else (0,1,2)
+            exp.append(tuple(round(o["bounds_mm"][3+i]-o["bounds_mm"][i],3) for i in perm))
+        act=[tuple(round(o["bounds_mm"][3+i]-o["bounds_mm"][i],3) for i in range(3)) for o in cand_objs]
+        if all(abs(x-y)<=0.05 for p,q in zip(sorted(exp),sorted(act)) for x,y in zip(p,q)):
+            return True
+        if not allow_inplane_rotation:
+            return False
     def matches(r_obj,c_obj,orient):
         r_lin=r_obj.get("linear_transform");c_lin=c_obj.get("linear_transform")
         if not isinstance(r_lin,(list,tuple)) or not isinstance(c_lin,(list,tuple)) or len(r_lin)!=9 or len(c_lin)!=9:
@@ -1020,18 +1484,39 @@ def same_item_dimensions(base,candidate,orientations,*,allow_inplane_rotation:bo
         if r_pm is not None and c_pm is not None:
             if len(r_pm)!=3 or len(c_pm)!=3 or not all(math.isclose(p,q,rel_tol=1e-4,abs_tol=0.01) for p,q in zip(r_pm,c_pm)):
                 return False
-        z_axis=1 if orient in ("x90","x-90") else 0 if orient in ("y90","y-90") else 2
-        if abs((r_obj["bounds_mm"][3+z_axis]-r_obj["bounds_mm"][z_axis])-(c_obj["bounds_mm"][5]-c_obj["bounds_mm"][2]))>0.05:
+        if orient in ROTATIONS:
+            z_axis=1 if orient in ("x90","x-90") else 0 if orient in ("y90","y-90") else 2
+            if abs((r_obj["bounds_mm"][3+z_axis]-r_obj["bounds_mm"][z_axis])-(c_obj["bounds_mm"][5]-c_obj["bounds_mm"][2]))>0.05:
+                return False
+            rot=IDENTITY[:9] if orient=="original" else ROTATIONS[orient][:9]
+        elif custom_rotations and orient in custom_rotations:
+            try:
+                rot=_validate_so3_matrix(custom_rotations[orient])
+            except GeometryError:
+                return False
+        else:
             return False
-        rot=IDENTITY[:9] if orient=="original" else ROTATIONS[orient][:9]
         m_req=_mat3_mul(rot,r_lin)
         m_inv=_mat3_inv(m_req)
         if m_inv is None:
             return False
         q=_mat3_mul(c_lin,m_inv)
-        return _is_inplane_z_rotation(q,tol=1e-3)
+        return _is_inplane_z_rotation(q,tol=1e-3) if allow_inplane_rotation else _is_identity_mat3(q,tol=1e-3)
     adj=[[j for j in range(n) if matches(base_objs[i],cand_objs[j],orientations[i])] for i in range(n)]
     return _has_perfect_matching(adj,n)
 
-def same_dimensions(base,candidate,orientation,*,allow_inplane_rotation:bool=False):
-    return same_item_dimensions(base,candidate,[orientation]*len(base["objects"]),allow_inplane_rotation=allow_inplane_rotation)
+def same_dimensions(
+    base,
+    candidate,
+    orientation,
+    *,
+    allow_inplane_rotation:bool=False,
+    custom_rotations:dict[str,list[float]|tuple[float,...]]|None=None,
+):
+    return same_item_dimensions(
+        base,
+        candidate,
+        [orientation]*len(base["objects"]),
+        allow_inplane_rotation=allow_inplane_rotation,
+        custom_rotations=custom_rotations,
+    )

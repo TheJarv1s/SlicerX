@@ -12,6 +12,7 @@ from . import __version__
 from .contracts import get_operation_schema, search_operations, validate_request_id
 from .doctor import locate_engine, run_doctor
 from .engine import (
+    CUSTOM_ORIENTATIONS,
     DEFAULT_REPAIR_MODE,
     OBJECTIVES,
     ORIENTATIONS,
@@ -44,7 +45,7 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
         default="balanced",
         help="Optimization objective: balanced (default), fast, cheap, low-waste (aliases: time, material, waste)",
     )
-    parser.add_argument("--orientations", nargs="+", choices=list(ORIENTATIONS), default=None)
+    parser.add_argument("--orientations", nargs="+", choices=[*ORIENTATIONS, *CUSTOM_ORIENTATIONS], default=None)
     parser.add_argument("--machine", type=Path)
     parser.add_argument("--process", type=Path)
     parser.add_argument("--filament", type=Path)
@@ -105,6 +106,13 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
         help="Allow candidates with new high geometric bed-adhesion/tipping risk to become winner",
     )
     parser.add_argument(
+        "--no-non-orthogonal",
+        dest="allow_non_orthogonal",
+        action="store_false",
+        default=True,
+        help="Disable automatic non-orthogonal support face detection (face-1/face-2)",
+    )
+    parser.add_argument(
         "--printer-profile",
         default=None,
         help="Remap 3MF printer profile to a local OrcaSlicer profile ('auto' or exact/substring profile name)",
@@ -161,7 +169,7 @@ def _run_with_receipt(
     filament,
     args: argparse.Namespace,
     expected_plan: tuple[str, str] | None = None,
-    plan_compat: str = "v05_w1",
+    plan_compat: str = "v05_w2",
 ) -> int:
     validate_request_id(request_id)
     _validate_workers(workers)
@@ -229,11 +237,13 @@ def _run_with_receipt(
             max_time=plan.get("max_time"),
             max_waste=plan.get("max_waste"),
             allow_adhesion_risk=plan.get("allow_adhesion_risk", False),
+            allow_non_orthogonal=plan.get("allow_non_orthogonal", True),
             printer_profile=plan.get("printer_profile"),
             repair=plan.get("repair", DEFAULT_REPAIR_MODE),
             _expected_plan=expected_plan,
             _plan_compat=plan_compat,
             _orientation_ranking=plan.get("orientation_ranking"),
+            _custom_rotations=plan.get("custom_rotations"),
         )
         status = "complete" if report.get("winner") else "no_winner"
         store.finish(request_id, status, result_summary=compact_report(report), error=None)
@@ -276,6 +286,8 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
         raw["max_time"] = None
         raw["max_waste"] = None
         raw["allow_adhesion_risk"] = False
+        raw["allow_non_orthogonal"] = False
+        raw["custom_rotations"] = {}
         raw["printer_profile"] = None
         raw["repair"] = DEFAULT_REPAIR_MODE
         compat = "v02"
@@ -286,6 +298,8 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
         raw["max_time"] = None
         raw["max_waste"] = None
         raw["allow_adhesion_risk"] = False
+        raw["allow_non_orthogonal"] = False
+        raw["custom_rotations"] = {}
         raw["printer_profile"] = None
         raw["repair"] = DEFAULT_REPAIR_MODE
         compat = "v03"
@@ -298,6 +312,8 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
             raw.get("max_waste"),
         )
         raw["allow_adhesion_risk"] = False
+        raw["allow_non_orthogonal"] = False
+        raw["custom_rotations"] = {}
         raw["printer_profile"] = None
         raw["repair"] = DEFAULT_REPAIR_MODE
         compat = "v04_w1"
@@ -311,10 +327,12 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
         )
         if type(raw["allow_adhesion_risk"]) is not bool:
             raise ValueError("Invalid ranking flags")
+        raw["allow_non_orthogonal"] = False
+        raw["custom_rotations"] = {}
         raw["printer_profile"] = None
         raw["repair"] = DEFAULT_REPAIR_MODE
         compat = "v04"
-    else:
+    elif "allow_non_orthogonal" not in raw and "custom_rotations" not in raw:
         raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
         raw["lock_z"], raw["no_supports"], raw["max_time"], raw["max_waste"] = normalize_constraints(
             raw.get("lock_z", False),
@@ -327,7 +345,28 @@ def _load_plan(plan_file: Path) -> tuple[dict, dict, str]:
         raw["repair"] = normalize_repair_mode(raw.get("repair", DEFAULT_REPAIR_MODE))
         if raw.get("printer_profile") is not None and not isinstance(raw.get("printer_profile"), str):
             raise ValueError("Invalid --printer-profile value")
+        raw["allow_non_orthogonal"] = False
+        raw["custom_rotations"] = {}
         compat = "v05_w1"
+    else:
+        raw["warning_policy"] = normalize_warning_policy(raw["warning_policy"], raw["allow_warnings"])
+        raw["lock_z"], raw["no_supports"], raw["max_time"], raw["max_waste"] = normalize_constraints(
+            raw.get("lock_z", False),
+            raw.get("no_supports", False),
+            raw.get("max_time"),
+            raw.get("max_waste"),
+        )
+        if type(raw["allow_adhesion_risk"]) is not bool or type(raw.get("allow_non_orthogonal", True)) is not bool:
+            raise ValueError("Invalid ranking flags")
+        raw["allow_non_orthogonal"] = raw.get("allow_non_orthogonal", True)
+        if raw.get("custom_rotations") is None:
+            raw["custom_rotations"] = {}
+        elif not isinstance(raw.get("custom_rotations"), dict):
+            raise ValueError("Invalid custom_rotations in plan")
+        raw["repair"] = normalize_repair_mode(raw.get("repair", DEFAULT_REPAIR_MODE))
+        if raw.get("printer_profile") is not None and not isinstance(raw.get("printer_profile"), str):
+            raise ValueError("Invalid --printer-profile value")
+        compat = "v05_w2"
     profiles = raw.get("profiles") or {}
     if not isinstance(profiles, dict):
         raise ValueError("Plan profiles must be a JSON object")
@@ -523,6 +562,7 @@ def main(argv=None):
                 max_time=args.max_time,
                 max_waste=args.max_waste,
                 allow_adhesion_risk=args.allow_adhesion_risk,
+                allow_non_orthogonal=args.allow_non_orthogonal,
                 printer_profile=args.printer_profile,
                 repair=args.repair,
                 orca_exe=orca_exe,
@@ -567,6 +607,7 @@ def main(argv=None):
                     max_time=args.max_time,
                     max_waste=args.max_waste,
                     allow_adhesion_risk=args.allow_adhesion_risk,
+                    allow_non_orthogonal=args.allow_non_orthogonal,
                     printer_profile=args.printer_profile,
                     repair=args.repair,
                     orca_exe=orca_exe,
@@ -601,6 +642,7 @@ def main(argv=None):
                     max_time=args.max_time,
                     max_waste=args.max_waste,
                     allow_adhesion_risk=args.allow_adhesion_risk,
+                    allow_non_orthogonal=args.allow_non_orthogonal,
                     printer_profile=args.printer_profile,
                     repair=args.repair,
                     orca_exe=orca_exe,
@@ -615,7 +657,7 @@ def main(argv=None):
                     filament=args.filament,
                     args=args,
                     expected_plan=(plan["input_sha256"], plan["params_sha256"]),
-                    plan_compat="v05_w1",
+                    plan_compat="v05_w2",
                 )
             report = optimize(
                 args.input,
@@ -638,6 +680,7 @@ def main(argv=None):
                 max_time=args.max_time,
                 max_waste=args.max_waste,
                 allow_adhesion_risk=args.allow_adhesion_risk,
+                allow_non_orthogonal=args.allow_non_orthogonal,
                 printer_profile=args.printer_profile,
                 repair=args.repair,
             )

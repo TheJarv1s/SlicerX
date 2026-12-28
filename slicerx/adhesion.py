@@ -13,6 +13,27 @@ _TWO_PI = 2.0 * math.pi
 _CARDINAL_ANGLES = (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi)
 _CATEGORIES = ("model", "brim", "skirt", "support", "tower", "other")
 
+SUPPORT_CRADLED_MIN_AREA_MM2 = 250.0
+SUPPORT_CRADLED_MIN_RATIO = 3.0
+SUPPORT_CRADLED_MIN_SPAN_MM = 18.0
+SUPPORT_CRADLED_MAX_TIPPING = 4.5
+SUPPORT_CRADLED_BRIM_SKIP_MODEL_AREA_MM2 = 15.0
+
+
+def _compute_support_cradled(
+    model_area: float,
+    support_area: float,
+    combined_min_span: float,
+    combined_tipping: float | None,
+) -> bool:
+    """Return True when the part rests primarily on a wide, stable first-layer support bed."""
+    return (
+        support_area >= SUPPORT_CRADLED_MIN_AREA_MM2
+        and support_area >= SUPPORT_CRADLED_MIN_RATIO * model_area
+        and combined_min_span >= SUPPORT_CRADLED_MIN_SPAN_MM
+        and (combined_tipping is None or combined_tipping <= SUPPORT_CRADLED_MAX_TIPPING)
+    )
+
 
 def _parse_positive_float(text: str) -> float | None:
     try:
@@ -174,8 +195,11 @@ def inspect_first_layer(sliced_3mf: Path, z_height_mm: float | None = None) -> d
             model_max_x = model_max_y = -float("inf")
             brim_min_x = brim_min_y = float("inf")
             brim_max_x = brim_max_y = -float("inf")
+            support_min_x = support_min_y = float("inf")
+            support_max_x = support_max_y = -float("inf")
             has_model_bounds = False
             has_brim_bounds = False
+            has_support_bounds = False
 
             with z.open(gcode_info) as handle:
                 for raw_bytes in handle:
@@ -323,6 +347,16 @@ def inspect_first_layer(sliced_3mf: Path, z_height_mm: float | None = None) -> d
                                 if sy1 > brim_max_y:
                                     brim_max_y = sy1
                                 has_brim_bounds = True
+                            elif cur_type == "support":
+                                if sx0 < support_min_x:
+                                    support_min_x = sx0
+                                if sx1 > support_max_x:
+                                    support_max_x = sx1
+                                if sy0 < support_min_y:
+                                    support_min_y = sy0
+                                if sy1 > support_max_y:
+                                    support_max_y = sy1
+                                has_support_bounds = True
 
                     cur_x = nx
                     cur_y = ny
@@ -339,6 +373,10 @@ def inspect_first_layer(sliced_3mf: Path, z_height_mm: float | None = None) -> d
     base_span_y = (model_max_y - model_min_y) if has_model_bounds else 0.0
     base_min_span = min(base_span_x, base_span_y) if has_model_bounds else 0.0
 
+    support_span_x = (support_max_x - support_min_x) if has_support_bounds else 0.0
+    support_span_y = (support_max_y - support_min_y) if has_support_bounds else 0.0
+    support_min_span = min(support_span_x, support_span_y) if has_support_bounds else 0.0
+
     has_brim = areas["brim"] > 0.0
     if has_model_bounds and has_brim and has_brim_bounds:
         eff_span_x = max(model_max_x, brim_max_x) - min(model_min_x, brim_min_x)
@@ -351,8 +389,30 @@ def inspect_first_layer(sliced_3mf: Path, z_height_mm: float | None = None) -> d
     else:
         effective_min_span = 0.0
 
+    comb_min_x = comb_min_y = float("inf")
+    comb_max_x = comb_max_y = -float("inf")
+    has_comb_bounds = False
+    for present, bx0, bx1, by0, by1 in (
+        (has_model_bounds, model_min_x, model_max_x, model_min_y, model_max_y),
+        (has_brim and has_brim_bounds, brim_min_x, brim_max_x, brim_min_y, brim_max_y),
+        (has_support_bounds, support_min_x, support_max_x, support_min_y, support_max_y),
+    ):
+        if present:
+            if bx0 < comb_min_x: comb_min_x = bx0
+            if bx1 > comb_max_x: comb_max_x = bx1
+            if by0 < comb_min_y: comb_min_y = by0
+            if by1 > comb_max_y: comb_max_y = by1
+            has_comb_bounds = True
+    combined_min_span = min(comb_max_x - comb_min_x, comb_max_y - comb_min_y) if has_comb_bounds else 0.0
+
     z_eff = z_height_mm if (z_height_mm is not None and math.isfinite(z_height_mm) and z_height_mm > 0.0) else max_z_header
     tipping_ratio = round(z_eff / effective_min_span, 2) if (z_eff is not None and z_eff > 0.0 and effective_min_span > 0.0) else None
+    combined_tipping_ratio = (
+        round(z_eff / combined_min_span, 2) if (z_eff is not None and z_eff > 0.0 and combined_min_span > 0.0) else None
+    )
+    support_cradled = _compute_support_cradled(
+        areas["model"], areas["support"], combined_min_span, combined_tipping_ratio
+    )
 
     return {
         "first_layer_height_mm": round(lh_final, 3),
@@ -367,9 +427,29 @@ def inspect_first_layer(sliced_3mf: Path, z_height_mm: float | None = None) -> d
         "base_span_y_mm": round(base_span_y, 2),
         "base_min_span_mm": round(base_min_span, 2),
         "effective_min_span_mm": round(effective_min_span, 2),
+        "support_span_x_mm": round(support_span_x, 2),
+        "support_span_y_mm": round(support_span_y, 2),
+        "support_min_span_mm": round(support_min_span, 2),
+        "combined_min_span_mm": round(combined_min_span, 2),
         "z_height_mm": round(z_eff, 2) if z_eff is not None else None,
         "tipping_ratio": tipping_ratio,
+        "combined_tipping_ratio": combined_tipping_ratio,
+        "support_cradled": support_cradled,
     }
+
+
+def _is_support_cradled(fl: dict) -> bool:
+    model_area = float(fl.get("model_contact_area_mm2") or 0.0)
+    support_area = float(fl.get("support_contact_area_mm2") or 0.0)
+    if "combined_min_span_mm" in fl or support_area > 0.0:
+        comb_span = float(fl.get("combined_min_span_mm") or 0.0)
+        comb_tip = fl.get("combined_tipping_ratio")
+        if comb_tip is None:
+            z_h = fl.get("z_height_mm")
+            if z_h is not None and comb_span > 0.0:
+                comb_tip = float(z_h) / comb_span
+        return _compute_support_cradled(model_area, support_area, comb_span, comb_tip)
+    return bool(fl.get("support_cradled", False))
 
 
 def assess_adhesion_risk(
@@ -378,7 +458,12 @@ def assess_adhesion_risk(
 ) -> dict:
     """Classify geometric bed-adhesion / tipping risk from parsed first-layer metrics."""
     if not isinstance(candidate_first_layer, dict):
-        return {"adhesion_risk": "low", "adhesion_reasons": [], "contact_ratio_vs_baseline": None}
+        return {
+            "adhesion_risk": "low",
+            "adhesion_reasons": [],
+            "contact_ratio_vs_baseline": None,
+            "support_cradled": False,
+        }
 
     model_area = float(candidate_first_layer.get("model_contact_area_mm2") or 0.0)
     brim_area = float(candidate_first_layer.get("brim_area_mm2") or 0.0)
@@ -393,6 +478,23 @@ def assess_adhesion_risk(
         base_area = float(baseline_first_layer.get("model_contact_area_mm2") or 0.0)
         if base_area > 1e-6:
             contact_ratio = round(model_area / base_area, 4)
+
+    if _is_support_cradled(candidate_first_layer):
+        support_area = float(candidate_first_layer.get("support_contact_area_mm2") or 0.0)
+        comb_span = float(candidate_first_layer.get("combined_min_span_mm") or 0.0)
+        comb_tip = candidate_first_layer.get("combined_tipping_ratio")
+        if comb_tip is None and z_height is not None and comb_span > 0.0:
+            comb_tip = round(float(z_height) / comb_span, 2)
+        tip_detail = f", combined_tipping={comb_tip:.2f}" if comb_tip is not None else ""
+        return {
+            "adhesion_risk": "medium",
+            "adhesion_reasons": [
+                f"support_cradled: model rests primarily on first-layer supports "
+                f"(support_contact={support_area:.1f}mm², combined_span={comb_span:.1f}mm{tip_detail})"
+            ],
+            "contact_ratio_vs_baseline": contact_ratio,
+            "support_cradled": True,
+        }
 
     brim_mitigated = has_brim and brim_area >= 25.0 and effective_area >= 40.0
 
@@ -422,18 +524,44 @@ def assess_adhesion_risk(
             "adhesion_risk": "high",
             "adhesion_reasons": high_reasons + medium_reasons,
             "contact_ratio_vs_baseline": contact_ratio,
+            "support_cradled": False,
         }
     if medium_reasons:
         return {
             "adhesion_risk": "medium",
             "adhesion_reasons": medium_reasons,
             "contact_ratio_vs_baseline": contact_ratio,
+            "support_cradled": False,
         }
     return {
         "adhesion_risk": "low",
         "adhesion_reasons": [],
         "contact_ratio_vs_baseline": contact_ratio,
+        "support_cradled": False,
     }
+
+
+def needs_adhesion_brim(
+    candidate_first_layer: dict | None,
+    baseline_first_layer: dict | None = None,
+) -> bool:
+    """Return True if an automatic outer brim rescue variant is worth spending a Stage 2 slot on."""
+    if not isinstance(candidate_first_layer, dict) or candidate_first_layer.get("has_brim"):
+        return False
+    assess = assess_adhesion_risk(candidate_first_layer, baseline_first_layer)
+    risk = assess["adhesion_risk"]
+    if risk not in ("high", "medium"):
+        return False
+    reasons = assess.get("adhesion_reasons") or []
+    model_area = float(candidate_first_layer.get("model_contact_area_mm2") or 0.0)
+    if (
+        risk == "medium"
+        and reasons
+        and all(r.startswith("support_cradled") for r in reasons)
+        and model_area < SUPPORT_CRADLED_BRIM_SKIP_MODEL_AREA_MM2
+    ):
+        return False
+    return True
 
 
 def evaluate_adhesion_block(

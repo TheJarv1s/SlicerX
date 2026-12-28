@@ -15,8 +15,19 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 from xml.etree import ElementTree as ET
-from .adhesion import assess_adhesion_risk, evaluate_adhesion_block, inspect_first_layer
-from .geometry import inspect_geometry, GeometryError, rank_orientations, rotate_project, same_dimensions
+from .adhesion import assess_adhesion_risk, evaluate_adhesion_block, inspect_first_layer, needs_adhesion_brim
+from .geometry import (
+    CUSTOM_ORIENTATIONS,
+    GeometryError,
+    _is_identity_mat3,
+    _mat3_inv,
+    _mat3_mul,
+    _validate_so3_matrix,
+    inspect_geometry,
+    rank_orientations,
+    rotate_project,
+    same_dimensions,
+)
 from .profiles import check_project_printer_support, remap_project_printer, resolve_target_printer
 from .project import project_config, normalized_config, prepare_project, write_project, validate_offline_config
 from .repair import DEFAULT_REPAIR_MODE, REPAIR_MODES, inspect_mesh_health, normalize_repair_mode, repair_mesh
@@ -578,14 +589,23 @@ def _save_report(directory, report):
             if c.get("adhesion_blocked"):
                 status += "; ADHESION_BLOCKED: " + str(c.get("adhesion_risk") or "high")
             elif c.get("adhesion_risk") in ("medium", "high"):
-                status += f"; adhesion: {c['adhesion_risk']}"
+                reasons = c.get("adhesion_reasons") or []
+                if c.get("adhesion_risk") == "medium" and reasons and all(str(r).startswith("support_cradled") for r in reasons):
+                    status += "; adhesion: medium (support_cradled)"
+                else:
+                    status += f"; adhesion: {c['adhesion_risk']}"
             if c.get("review_required"):status+="; REVIEW: "+str(c.get("overrides") or "settings/layout tradeoff")
             fl = c.get("first_layer") or m.get("first_layer")
             if isinstance(fl, dict):
                 fl_parts = [f"{fl.get('model_contact_area_mm2', 0):.1f}mm²"]
                 if fl.get("has_brim"):
                     fl_parts.append(f"+brim {fl.get('brim_area_mm2', 0):.1f}mm²")
-                if fl.get("tipping_ratio") is not None:
+                if fl.get("support_cradled"):
+                    fl_parts.append(f"sup={fl.get('support_contact_area_mm2', 0):.0f}mm²")
+                    if fl.get("combined_tipping_ratio") is not None:
+                        fl_parts.append(f"comb_tip={fl['combined_tipping_ratio']:.2f}")
+                    fl_parts.append("support_cradled")
+                elif fl.get("tipping_ratio") is not None:
                     fl_parts.append(f"tip={fl['tipping_ratio']:.2f}")
                 if c.get("adhesion_risk"):
                     fl_parts.append(str(c["adhesion_risk"]))
@@ -617,6 +637,23 @@ def _normalize_printer_profile(printer_profile: str | None) -> str | None:
     return printer_profile.strip()
 
 
+def _normalize_custom_rotations(custom_rotations: dict | None) -> dict[str, list[float]]:
+    if custom_rotations is None:
+        return {}
+    if not isinstance(custom_rotations, dict):
+        raise ValueError("custom_rotations must be a JSON object")
+    out: dict[str, list[float]] = {}
+    for name, mat in custom_rotations.items():
+        if not isinstance(name, str) or name not in CUSTOM_ORIENTATIONS:
+            raise ValueError(f"Unsupported custom orientation name: {name!r}")
+        try:
+            validated = _validate_so3_matrix(mat)
+        except GeometryError as exc:
+            raise ValueError(f"Invalid custom rotation matrix for {name}: {exc}") from exc
+        out[name] = [round(v, 12) for v in validated]
+    return out
+
+
 def _build_plan_internal(
     source,
     orientations=None,
@@ -637,10 +674,12 @@ def _build_plan_internal(
     allow_adhesion_risk: bool = False,
     printer_profile: str | None = None,
     repair: str = DEFAULT_REPAIR_MODE,
+    allow_non_orthogonal: bool = True,
     *,
     _include_ranking: bool = True,
     _orca_exe: Path | None = None,
     _include_mesh_health: bool = True,
+    _custom_rotations: dict | None = None,
 ) -> tuple[dict, dict[str, str]]:
     from .tuning import SEARCH_MODES
     source = Path(source).resolve()
@@ -653,15 +692,22 @@ def _build_plan_internal(
     norm_objective = normalize_objective(objective)
     if type(timeout) is not int or not 1 <= timeout <= 1800:
         raise ValueError("Timeout must be 1..1800 seconds")
-    if type(allow_warnings) is not bool or type(allow_tradeoffs) is not bool or type(allow_adhesion_risk) is not bool:
+    if (
+        type(allow_warnings) is not bool
+        or type(allow_tradeoffs) is not bool
+        or type(allow_adhesion_risk) is not bool
+        or type(allow_non_orthogonal) is not bool
+    ):
         raise ValueError("Invalid ranking flags")
     lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
     policy = normalize_warning_policy(warning_policy, allow_warnings)
     effective_allow = policy == "allow"
     norm_printer_profile = _normalize_printer_profile(printer_profile)
     norm_repair = normalize_repair_mode(repair)
+    supplied_custom = _normalize_custom_rotations(_custom_rotations)
+    allowed_orient_names = set(ORIENTATIONS) | set(CUSTOM_ORIENTATIONS)
     if orientations is not None and (not isinstance(orientations, (list, tuple))
-                                    or any(not isinstance(o, str) or o not in ORIENTATIONS for o in orientations)):
+                                    or any(not isinstance(o, str) or o not in allowed_orient_names for o in orientations)):
         raise ValueError("Invalid orientations")
     printer_remap_preview = None
     if norm_printer_profile is not None:
@@ -686,18 +732,37 @@ def _build_plan_internal(
             }
     limit = budget if search == "orientation" else max(1, min(6, budget // 2))
     orientation_ranking = None
+    detected_custom: dict[str, list[float]] = dict(supplied_custom)
+    effective_non_ortho = allow_non_orthogonal and (not lock_z)
     if lock_z:
         order = ["original"]
+        detected_custom = {}
     elif orientations is None:
         if _include_ranking:
-            orientation_ranking = rank_orientations(source, objective=norm_objective)
+            orientation_ranking = rank_orientations(
+                source, objective=norm_objective, allow_non_orthogonal=effective_non_ortho
+            )
             order = list(orientation_ranking["recommended_order"])[:limit]
+            for k, v in (orientation_ranking.get("custom_rotations") or {}).items():
+                detected_custom.setdefault(k, v)
         else:
             order = list(ORIENTATIONS)[:limit]
     else:
         if _include_ranking:
-            orientation_ranking = rank_orientations(source, objective=norm_objective)
+            orientation_ranking = rank_orientations(
+                source, objective=norm_objective, allow_non_orthogonal=effective_non_ortho
+            )
+            for k, v in (orientation_ranking.get("custom_rotations") or {}).items():
+                detected_custom.setdefault(k, v)
+        for o in orientations:
+            if o not in ORIENTATIONS and o not in detected_custom:
+                raise ValueError(f"Invalid orientation {o!r}: non-orthogonal face not detected for this model")
         order = list(dict.fromkeys(["original", *orientations]))[:limit]
+    active_custom_rotations = {
+        o: [round(float(v), 12) for v in detected_custom[o]]
+        for o in order
+        if o in detected_custom
+    }
     mesh_health_summary = None
     if _include_mesh_health:
         try:
@@ -726,18 +791,24 @@ def _build_plan_internal(
     }
     v04_params = {**v04_w1_params, "allow_adhesion_risk": allow_adhesion_risk}
     v05_w1_params = {**v04_params, "printer_profile": norm_printer_profile, "repair": norm_repair}
+    v05_w2_params = {
+        **v05_w1_params,
+        "allow_non_orthogonal": allow_non_orthogonal,
+        "custom_rotations": active_custom_rotations,
+    }
     digests = {
         "v02": hashlib.sha256(json.dumps({**v02_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v03": hashlib.sha256(json.dumps({**v03_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v04_w1": hashlib.sha256(json.dumps({**v04_w1_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v04": hashlib.sha256(json.dumps({**v04_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
         "v05_w1": hashlib.sha256(json.dumps({**v05_w1_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
+        "v05_w2": hashlib.sha256(json.dumps({**v05_w2_params, "profiles": profiles}, sort_keys=True).encode()).hexdigest(),
     }
     plan = {
-        **v05_w1_params,
+        **v05_w2_params,
         "input": str(source),
         "input_sha256": _hash(source),
-        "params_sha256": digests["v05_w1"],
+        "params_sha256": digests["v05_w2"],
         "max_slices": len(order) if search == "orientation" else budget,
         "orientation_ranking": orientation_ranking,
         "printer_remap": printer_remap_preview,
@@ -766,6 +837,7 @@ def build_plan(
     allow_adhesion_risk: bool = False,
     printer_profile: str | None = None,
     repair: str = DEFAULT_REPAIR_MODE,
+    allow_non_orthogonal: bool = True,
     *,
     orca_exe: Path | None = None,
 ) -> dict:
@@ -773,7 +845,8 @@ def build_plan(
         source, orientations, objective, machine, process, filament,
         timeout, allow_warnings, search, budget, allow_tradeoffs, warning_policy,
         lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
-        printer_profile=printer_profile, repair=repair, _orca_exe=orca_exe,
+        printer_profile=printer_profile, repair=repair,
+        allow_non_orthogonal=allow_non_orthogonal, _orca_exe=orca_exe,
     )
     return plan
 
@@ -809,17 +882,19 @@ def optimize(
     allow_adhesion_risk: bool = False,
     printer_profile: str | None = None,
     repair: str = DEFAULT_REPAIR_MODE,
+    allow_non_orthogonal: bool = True,
     *,
     _expected_plan=None,
     _legacy_v02_plan: bool = False,
     _plan_compat: str | None = None,
     _orientation_ranking: dict | None = None,
+    _custom_rotations: dict | None = None,
 ):
     source,output,exe=map(lambda x:Path(x).resolve(),(source,output,exe))
     from .tuning import adhesion_brim_variant, ams_variant_note, plan_variants, validate_variant, rank_candidates, pareto, same_rigid_shape
     if type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("Workers must be an integer from 1 to 4")
-    if type(allow_adhesion_risk) is not bool:
+    if type(allow_adhesion_risk) is not bool or type(allow_non_orthogonal) is not bool:
         raise ValueError("Invalid ranking flags")
     norm_objective = normalize_objective(objective)
     lock_z, no_supports, max_time, max_waste = normalize_constraints(lock_z, no_supports, max_time, max_waste)
@@ -827,15 +902,20 @@ def optimize(
     effective_allow = policy == "allow"
     norm_printer_profile = _normalize_printer_profile(printer_profile)
     norm_repair = normalize_repair_mode(repair)
-    compat = _plan_compat or ("v02" if _legacy_v02_plan else "v05_w1")
+    compat = _plan_compat or ("v02" if _legacy_v02_plan else "v05_w2")
+    active_custom_for_check = _custom_rotations
+    resolved_order_for_check = orientations
     def checked_plan(include_ranking: bool = True, include_mesh_health: bool = False):
+        eff_orients = orientations if include_ranking else resolved_order_for_check
         plan, digests = _build_plan_internal(
-            source, orientations, objective, machine, process, filament, timeout,
+            source, eff_orients, objective, machine, process, filament, timeout,
             allow_warnings, search, budget, allow_tradeoffs, warning_policy,
             lock_z, no_supports, max_time, max_waste, allow_adhesion_risk,
             printer_profile=norm_printer_profile, repair=norm_repair,
+            allow_non_orthogonal=allow_non_orthogonal,
             _include_ranking=include_ranking, _orca_exe=exe,
             _include_mesh_health=include_mesh_health,
+            _custom_rotations=active_custom_for_check,
         )
         expected_digest = digests[compat]
         if _expected_plan is not None and (plan["input_sha256"], expected_digest) != _expected_plan:
@@ -845,6 +925,9 @@ def optimize(
     plan = checked_plan(include_ranking=(_orientation_ranking is None), include_mesh_health=False)
     orientation_ranking = _orientation_ranking if _orientation_ranking is not None else plan.get("orientation_ranking")
     order = plan["stage1_orientations"]
+    resolved_order_for_check = order
+    custom_rotations = dict(plan.get("custom_rotations") or {})
+    active_custom_for_check = custom_rotations
     before = plan["input_sha256"]
     output.mkdir(parents=True, exist_ok=False)
     candidates=[]
@@ -920,11 +1003,30 @@ def optimize(
         target=work/"sliced.3mf"
         try:
             candidate_source=prepared_source
-            if source.suffix.lower()==".3mf" and o!="original":
+            effective_custom=custom_rotations
+            if o in custom_rotations:
                 candidate_source=work/"rotated-input.3mf"
-                item_bounds=[obj["bounds_mm"] for obj in prepared_geometry["objects"]] if prepared_geometry is not None else None
-                rotate_project(prepared_source,candidate_source,o,item_bounds=item_bounds)
-            args=build_command(exe,candidate_source,work,o,machine,process,filament,timeout=timeout)
+                if source.suffix.lower()==".3mf":
+                    rotate_project(prepared_source,candidate_source,o,custom_rotations=custom_rotations)
+                else:
+                    orig_lin=(
+                        base.geometry["objects"][0].get("linear_transform")
+                        if (base and base.geometry.get("objects")) else None
+                    )
+                    rot_req=custom_rotations[o]
+                    if orig_lin is not None and not _is_identity_mat3(orig_lin, tol=1e-6):
+                        inv_orig=_mat3_inv(orig_lin)
+                        if inv_orig is not None:
+                            rot_req=list(_mat3_mul(rot_req, inv_orig))
+                    effective_custom={o: rot_req}
+                    rotate_project(Path(original.path),candidate_source,o,custom_rotations=effective_custom)
+                args=build_command(exe,candidate_source,work,"original",None,None,None,timeout=timeout)
+            else:
+                if source.suffix.lower()==".3mf" and o!="original":
+                    candidate_source=work/"rotated-input.3mf"
+                    item_bounds=[obj["bounds_mm"] for obj in prepared_geometry["objects"]] if prepared_geometry is not None else None
+                    rotate_project(prepared_source,candidate_source,o,item_bounds=item_bounds)
+                args=build_command(exe,candidate_source,work,o,machine,process,filament,timeout=timeout)
             metrics=_slice_candidate(args,work,timeout,runner,exe)
             if expected_profile is not None:
                 from .tuning import _equal
@@ -938,7 +1040,13 @@ def optimize(
                 ref_geometry=prepared_geometry if prepared_geometry is not None else base.geometry
                 if (metrics.object_count,metrics.filament_ids,metrics.profile,metrics.generator,metrics.geometry["mesh_signatures"])!=(base.object_count,base.filament_ids,base.profile,base.generator,base.geometry["mesh_signatures"]):
                     raise SliceError("Candidate changed object count, used filaments, effective profile, mesh/paint signature or engine")
-                if not same_dimensions(ref_geometry,metrics.geometry,o,allow_inplane_rotation=True) or not same_rigid_shape(base.geometry,metrics.geometry):
+                if not same_dimensions(
+                    ref_geometry,
+                    metrics.geometry,
+                    o,
+                    allow_inplane_rotation=True,
+                    custom_rotations=effective_custom if o in effective_custom else None,
+                ) or not same_rigid_shape(base.geometry,metrics.geometry):
                     raise SliceError("Candidate dimensions changed beyond the requested rigid rotation")
         except (SliceError,GeometryError,OSError,ValueError,KeyError,zipfile.BadZipFile) as exc: err=str(exc)
         return Candidate(o,str(target),metrics,err,round(time.monotonic()-begin,3))
@@ -989,15 +1097,14 @@ def optimize(
             def _needs_brim(cand):
                 if not cand or not cand.metrics or not isinstance(cand.metrics.first_layer, dict):
                     return False
-                if cand.metrics.first_layer.get("has_brim"):
-                    return False
                 b_fl = base.first_layer if (base and cand.orientation != "original") else None
-                return assess_adhesion_risk(cand.metrics.first_layer, b_fl)["adhesion_risk"] in ("high", "medium")
+                return needs_adhesion_brim(cand.metrics.first_layer, b_fl)
 
             brim_pair = None
             for cand_check in (best_stage1, anchor):
                 if _needs_brim(cand_check):
-                    brim_v = adhesion_brim_variant(cand_check.metrics)
+                    b_fl = base.first_layer if (base and cand_check.orientation != "original") else None
+                    brim_v = adhesion_brim_variant(cand_check.metrics, baseline_first_layer=b_fl)
                     if brim_v is not None:
                         brim_pair = (brim_v, cand_check)
                         break
@@ -1118,6 +1225,7 @@ def optimize(
             "unverified":list(UNVERIFIED),"input":str(source),"input_sha256":before,"slicer":str(exe),
             "objective":norm_objective,"lock_z":lock_z,"no_supports":no_supports,"max_time":max_time,"max_waste":max_waste,
             "allow_adhesion_risk":allow_adhesion_risk,
+            "allow_non_orthogonal":allow_non_orthogonal,"custom_rotations":custom_rotations,
             "printer_profile":norm_printer_profile,"repair":norm_repair,
             "printer_remap":printer_remap,"mesh_repair":mesh_repair,
             "orientation_ranking":orientation_ranking,

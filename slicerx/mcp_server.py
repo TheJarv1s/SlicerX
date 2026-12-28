@@ -30,6 +30,7 @@ def build_server(jobs) -> FastMCP:
         max_time: float | None = None,
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
+        allow_non_orthogonal: bool = True,
         printer_profile: str | None = None,
         repair: str = "auto",
     ) -> dict:
@@ -54,6 +55,7 @@ def build_server(jobs) -> FastMCP:
             max_time=max_time,
             max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
+            allow_non_orthogonal=allow_non_orthogonal,
             printer_profile=printer_profile,
             repair=repair,
         )
@@ -95,6 +97,7 @@ def build_server(jobs) -> FastMCP:
         max_time: float | None = None,
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
+        allow_non_orthogonal: bool = True,
         printer_profile: str | None = None,
         repair: str = "auto",
     ) -> dict:
@@ -117,6 +120,7 @@ def build_server(jobs) -> FastMCP:
             max_time=max_time,
             max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
+            allow_non_orthogonal=allow_non_orthogonal,
             printer_profile=printer_profile,
             repair=repair,
         )

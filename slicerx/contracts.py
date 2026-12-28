@@ -7,7 +7,7 @@ _REQUEST_ID = r"^[A-Za-z0-9._-]{4,64}$"
 _PATH = {"type": "string", "minLength": 1}
 _OPTIONS = {
     "source": _PATH,
-    "orientations": {"type": "array", "items": {"enum": ["original", "x90", "x-90", "y90", "y-90", "x180"]}},
+    "orientations": {"type": "array", "items": {"enum": ["original", "x90", "x-90", "y90", "y-90", "x180", "face-1", "face-2"]}},
     "objective": {"enum": ["balanced", "fast", "cheap", "low-waste", "time", "material", "waste"]},
     "search": {"enum": ["orientation", "layout", "supports", "settings", "full"]},
     "budget": {"type": "integer", "minimum": 1, "maximum": 32},
@@ -19,6 +19,7 @@ _OPTIONS = {
     "max_time": {"type": "number", "exclusiveMinimum": 0},
     "max_waste": {"type": "number", "minimum": 0},
     "allow_adhesion_risk": {"type": "boolean"},
+    "allow_non_orthogonal": {"type": "boolean"},
     "printer_profile": {"type": "string", "minLength": 1},
     "repair": {"enum": ["auto", "always", "off"]},
     "machine": _PATH, "process": _PATH, "filament": _PATH,
@@ -45,7 +46,7 @@ OPERATIONS = {op["name"]: op for op in (
     _operation("inspect", "Inspect a model, project or sliced plate.",
                {"path": _PATH}, ["path"], ["mode", "path", "printer_supported_locally", "mesh_health"]),
     _operation("plan", "Validate inputs and plan candidate slices.",
-               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices", "warning_policy", "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "printer_profile", "repair", "printer_remap", "mesh_health", "orientation_ranking"]),
+               _OPTIONS, ["source"], ["input_sha256", "params_sha256", "stage1_orientations", "max_slices", "warning_policy", "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "allow_non_orthogonal", "custom_rotations", "printer_profile", "repair", "printer_remap", "mesh_health", "orientation_ranking"]),
     _operation("optimize", "Slice candidates and select a winner.",
                _EXECUTION, ["source", "output"], ["winner", "best_3mf", "best_project_3mf"], True),
     _operation("execute", "Execute an optimization with a local request receipt.",
