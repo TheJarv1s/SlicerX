@@ -272,7 +272,7 @@ _COS_CLUSTER_MERGE = math.cos(math.radians(6.0))
 _COS_CLUSTER_SEPARATE = math.cos(math.radians(15.0))
 _NON_ORTHO_QUANT = 14
 _MAX_NON_ORTHO_FACES = 2
-_OBJ_ALIAS = {"time": "fast", "material": "cheap", "waste": "low-waste"}
+_OBJ_ALIAS = {"time": "fast", "material": "cheap", "waste": "low-waste", "strength": "strong"}
 COLOR_SLICE_STEP_MM = 0.4
 _VERT_RE = re.compile(rb'x="([^"]+)"\s+y="([^"]+)"\s+z="([^"]+)"')
 _TRI_RE = re.compile(rb'v1="(\d+)"\s+v2="(\d+)"\s+v3="(\d+)"')
@@ -730,7 +730,7 @@ def rank_orientations(
     t0 = time.perf_counter()
     source = Path(source)
     norm_obj = _OBJ_ALIAS.get(objective, objective)
-    if norm_obj not in ("balanced", "fast", "cheap", "low-waste"):
+    if norm_obj not in ("balanced", "fast", "cheap", "low-waste", "strong"):
         raise ValueError(f"Unknown objective: {objective}")
     if type(max_sample_tris) is not int or max_sample_tris < 1:
         raise ValueError("max_sample_tris must be a positive integer")
@@ -1058,6 +1058,8 @@ def rank_orientations(
     if is_multicolor:
         if norm_obj == "low-waste":
             w_contact, w_fp, w_ov, w_z, w_mc = 0.15, 0.05, 0.20, 0.10, 0.50
+        elif norm_obj == "strong":
+            w_contact, w_fp, w_ov, w_z, w_mc = 0.20, 0.15, 0.15, 0.40, 0.10
         elif norm_obj == "fast":
             w_contact, w_fp, w_ov, w_z, w_mc = 0.20, 0.10, 0.30, 0.20, 0.20
         else:
@@ -1066,6 +1068,8 @@ def rank_orientations(
         w_mc = 0.0
         if norm_obj == "low-waste":
             w_contact, w_fp, w_ov, w_z = 0.15, 0.10, 0.25, 0.50
+        elif norm_obj == "strong":
+            w_contact, w_fp, w_ov, w_z = 0.25, 0.15, 0.15, 0.45
         elif norm_obj == "fast":
             w_contact, w_fp, w_ov, w_z = 0.25, 0.15, 0.35, 0.25
         else:
@@ -1520,3 +1524,831 @@ def same_dimensions(
         allow_inplane_rotation=allow_inplane_rotation,
         custom_rotations=custom_rotations,
     )
+
+
+_DEFAULT_BED_MM = (256.0, 256.0)
+_PLATE_GRID_FACTOR = 1.2
+_STALE_PLATE_ASSET_RE = re.compile(
+    r"Metadata/(?:plate_\d+\.(?:gcode(?:\.md5)?|statistics\.json|json|png)|"
+    r"plate_\d+_small\.png|plate_no_light_\d+\.png|top_\d+\.png|pick_\d+\.png)"
+)
+
+
+def _parse_bed_size(z: zipfile.ZipFile) -> tuple[float, float]:
+    """Read (bed_w, bed_h) from Metadata/project_settings.config printable_area."""
+    if "Metadata/project_settings.config" not in z.namelist():
+        return _DEFAULT_BED_MM
+    try:
+        import json as _json
+        info = z.getinfo("Metadata/project_settings.config")
+        if info.file_size > MAX_MODEL_XML:
+            return _DEFAULT_BED_MM
+        cfg = _json.loads(z.read(info))
+        area = cfg.get("printable_area") if isinstance(cfg, dict) else None
+        if isinstance(area, list) and area:
+            xs: list[float] = []
+            ys: list[float] = []
+            for pt in area:
+                if isinstance(pt, str) and "x" in pt:
+                    sx, sy = pt.split("x", 1)
+                    x_v, y_v = float(sx.strip()), float(sy.strip())
+                    if math.isfinite(x_v) and math.isfinite(y_v):
+                        xs.append(x_v)
+                        ys.append(y_v)
+            if xs and ys:
+                w = max(xs) - min(xs)
+                h = max(ys) - min(ys)
+                if w > 10.0 and h > 10.0:
+                    return (w, h)
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return _DEFAULT_BED_MM
+
+
+def _pack_aabbs_on_bed(
+    sizes_xy: list[tuple[float, float]],
+    bed_w: float,
+    bed_h: float,
+    *,
+    margin: float = 18.0,
+    gap: float = 10.0,
+) -> list[tuple[float, float]]:
+    """Deterministically pack XY AABBs onto a single bed centered around (bed_w/2, bed_h/2).
+
+    Returns a list of (cx, cy) centers in the same order as sizes_xy with zero overlap.
+    Raises GeometryError if items cannot fit on the bed.
+    """
+    n = len(sizes_xy)
+    if n == 0:
+        return []
+    if n == 1:
+        w, h = sizes_xy[0]
+        if w > bed_w + 1e-3 or h > bed_h + 1e-3:
+            raise GeometryError(f"Object {w:.1f}x{h:.1f}mm exceeds bed {bed_w:.1f}x{bed_h:.1f}mm")
+        return [(bed_w * 0.5, bed_h * 0.5)]
+
+    avail_w = max(10.0, bed_w - 2.0 * margin)
+    avail_h = max(10.0, bed_h - 2.0 * margin)
+
+    for cur_margin, cur_gap in ((margin, gap), (8.0, 5.0), (2.0, 2.0)):
+        aw = bed_w - 2.0 * cur_margin
+        ah = bed_h - 2.0 * cur_margin
+        if aw <= 0.0 or ah <= 0.0:
+            continue
+        order = sorted(range(n), key=lambda i: (-sizes_xy[i][1], -sizes_xy[i][0], i))
+        rows: list[list[tuple[int, float, float, float]]] = []
+        cur_row: list[tuple[int, float, float, float]] = []
+        cur_x = 0.0
+        cur_row_h = 0.0
+        fits = True
+        for idx in order:
+            w, h = sizes_xy[idx]
+            if w > aw + 1e-3 or h > ah + 1e-3:
+                fits = False
+                break
+            need = w if not cur_row else (cur_x + cur_gap + w)
+            if cur_row and need > aw + 1e-3:
+                rows.append(cur_row)
+                cur_row = [(idx, 0.0, w, h)]
+                cur_x = w
+                cur_row_h = h
+            else:
+                x0 = 0.0 if not cur_row else (cur_x + cur_gap)
+                cur_row.append((idx, x0, w, h))
+                cur_x = x0 + w
+                if h > cur_row_h:
+                    cur_row_h = h
+        if not fits:
+            continue
+        if cur_row:
+            rows.append(cur_row)
+        row_heights = [max(item[3] for item in r) for r in rows]
+        total_h = sum(row_heights) + cur_gap * max(0, len(rows) - 1)
+        if total_h > ah + 1e-3:
+            continue
+        centers: list[tuple[float, float]] = [(0.0, 0.0)] * n
+        y_cursor = (bed_h - total_h) * 0.5
+        for row, rh in zip(rows, row_heights):
+            row_w = row[-1][1] + row[-1][2]
+            x_offset = (bed_w - row_w) * 0.5
+            for idx, rx, w, h in row:
+                cx = x_offset + rx + w * 0.5
+                cy = y_cursor + rh * 0.5
+                centers[idx] = (cx, cy)
+            y_cursor += rh + cur_gap
+        return centers
+
+    raise GeometryError(
+        f"Objects ({sum(w for w, _ in sizes_xy):.1f}mm total width) do not fit on bed {bed_w:.1f}x{bed_h:.1f}mm"
+    )
+
+
+def _load_3mf_items_for_analysis(source: Path, max_sample_tris: int = 40000) -> list[dict]:
+    """Load per-item meshes, world bounds, object_id, and color sets from a 3MF archive."""
+    items_out: list[dict] = []
+    with zipfile.ZipFile(source) as z:
+        parsed_headers = {}
+        nodes = 0
+
+        def get_model(name):
+            if name in parsed_headers:
+                return parsed_headers[name]
+            info = z.getinfo(name)
+            if info.file_size > MAX_MODEL_XML:
+                raise GeometryError(f"3MF geometry too large to validate: {name}")
+            raw = z.read(info)
+            if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                raise GeometryError("Invalid model XML")
+            if len(raw) < 2_000_000 or b"<components" in raw:
+                r = ET.fromstring(raw)
+                if r.get("unit", "millimeter") != "millimeter":
+                    raise GeometryError("Only millimeter 3MF models supported")
+                res = r.find(CORE + "resources")
+                if res is None:
+                    raise GeometryError("Missing resources")
+                objs = {o.get("id"): o for o in res.findall(CORE + "object")}
+                if len(objs) != len(res.findall(CORE + "object")):
+                    raise GeometryError("Duplicate object ID")
+                parsed_headers[name] = ("et", objs, raw, r)
+            else:
+                parsed_headers[name] = ("raw", None, raw, None)
+            return parsed_headers[name]
+
+        obj_ext, part_ext = _parse_model_settings_extruders(z)
+
+        def walk(name, oid, t, stack, leaves, root_oid, base_ext):
+            nonlocal nodes
+            nodes += 1
+            if nodes > 5000 or len(stack) > 40 or (name, oid) in stack:
+                raise GeometryError("Invalid component graph")
+            kind, objs, _raw, _r = get_model(name)
+            if kind == "et":
+                obj = objs[oid]
+                cs = obj.find(CORE + "components")
+                if cs is not None:
+                    for c in cs.findall(CORE + "component"):
+                        target = c.get(PROD + "path", name)
+                        target = (
+                            target.lstrip("/")
+                            if target.startswith("/")
+                            else (name if target == name else posixpath.normpath(posixpath.join(posixpath.dirname(name), target)))
+                        )
+                        if not target.startswith("3D/") or ".." in target.split("/"):
+                            raise GeometryError("Unsupported component path")
+                        c_oid = c.attrib["objectid"]
+                        comp_ext = part_ext.get((root_oid, c_oid), base_ext)
+                        walk(
+                            target,
+                            c_oid,
+                            _compose(_transform(c.get("transform")), t),
+                            stack + [(name, oid)],
+                            leaves,
+                            root_oid,
+                            comp_ext,
+                        )
+                    return
+            leaves.append((name, oid, t, base_ext))
+
+        _, _, _, root = get_model("3D/3dmodel.model")
+        build = root.find(CORE + "build")
+        if build is None:
+            raise GeometryError("No build")
+        printable_items = [it for it in build.findall(CORE + "item") if it.get("printable", "1") in ("1", "true")]
+        if not printable_items:
+            return []
+
+        item_leaves = []
+        for it in printable_items:
+            root_oid = it.attrib["objectid"]
+            base_ext = obj_ext.get(root_oid, "1")
+            leaves = []
+            walk("3D/3dmodel.model", root_oid, _transform(it.get("transform")), [], leaves, root_oid, base_ext)
+            item_leaves.append((root_oid, leaves))
+
+        total_leaf_count = max(1, sum(len(ls) for _, ls in item_leaves))
+        leaf_budget = max(1, max_sample_tris // total_leaf_count)
+
+        for item_idx, (root_oid, leaves) in enumerate(item_leaves):
+            meshes = []
+            colors: set[str] = set()
+            color_to_id: dict[str, int] = {}
+            total_tris = 0
+            sampled_tris = 0
+            xmin = ymin = zmin = float("inf")
+            xmax = ymax = zmax = -float("inf")
+            for name, oid, t, leaf_ext in leaves:
+                kind, objs, raw, _r = get_model(name)
+                vs, tris, paints, nt = _extract_3mf_leaf_mesh(kind, objs, raw, oid, leaf_budget)
+                if t != IDENTITY:
+                    t00, t01, t02, t10, t11, t12, t20, t21, t22, tx, ty, tz = t
+                    vs = [
+                        (
+                            x * t00 + y * t10 + z * t20 + tx,
+                            x * t01 + y * t11 + z * t21 + ty,
+                            x * t02 + y * t12 + z * t22 + tz,
+                        )
+                        for x, y, z in vs
+                    ]
+                for x, y, z in vs:
+                    if x < xmin: xmin = x
+                    if x > xmax: xmax = x
+                    if y < ymin: ymin = y
+                    if y > ymax: ymax = y
+                    if z < zmin: zmin = z
+                    if z > zmax: zmax = z
+                total_tris += nt
+                sampled_tris += len(tris)
+                base_color = f"ext:{leaf_ext}"
+                colors.add(base_color)
+                base_cid = color_to_id.setdefault(base_color, len(color_to_id))
+                if paints is not None:
+                    tri_cids = []
+                    for pc in paints:
+                        if pc:
+                            ck = _decode_paint_color(pc)
+                            colors.add(ck)
+                            tri_cids.append(color_to_id.setdefault(ck, len(color_to_id)))
+                        else:
+                            tri_cids.append(base_cid)
+                else:
+                    tri_cids = None
+                meshes.append((vs, tris, nt / max(1, len(tris)), base_cid, tri_cids))
+
+            if not meshes or not all(math.isfinite(v) for v in (xmin, ymin, zmin, xmax, ymax, zmax)):
+                continue
+            items_out.append({
+                "item_index": item_idx,
+                "object_id": root_oid,
+                "meshes": meshes,
+                "bounds_mm": (xmin, ymin, zmin, xmax, ymax, zmax),
+                "colors": sorted(colors),
+                "total_triangles": total_tris,
+                "sampled_triangles": sampled_tris,
+            })
+    return items_out
+
+
+def _objective_weights(norm_obj: str, is_multicolor: bool) -> tuple[float, float, float, float, float]:
+    if is_multicolor:
+        if norm_obj == "low-waste":
+            return (0.15, 0.05, 0.20, 0.10, 0.50)
+        if norm_obj == "strong":
+            return (0.20, 0.15, 0.15, 0.40, 0.10)
+        if norm_obj == "fast":
+            return (0.20, 0.10, 0.30, 0.20, 0.20)
+        return (0.25, 0.15, 0.25, 0.10, 0.25)
+    if norm_obj == "low-waste":
+        return (0.15, 0.10, 0.25, 0.50, 0.0)
+    if norm_obj == "strong":
+        return (0.25, 0.15, 0.15, 0.45, 0.0)
+    if norm_obj == "fast":
+        return (0.25, 0.15, 0.35, 0.25, 0.0)
+    return (0.30, 0.20, 0.35, 0.15, 0.0)
+
+
+def rank_item_orientations(
+    source: Path,
+    *,
+    objective: str = "balanced",
+    lock_z: bool = False,
+    max_sample_tris: int = 40000,
+) -> list[dict]:
+    """Evaluate the best cardinal orientation of each independent <item> in a 3MF archive."""
+    source = Path(source)
+    norm_obj = _OBJ_ALIAS.get(objective, objective)
+    if norm_obj not in ("balanced", "fast", "cheap", "low-waste", "strong"):
+        raise ValueError(f"Unknown objective: {objective}")
+    if source.suffix.lower() != ".3mf":
+        return []
+    items = _load_3mf_items_for_analysis(source, max_sample_tris=max_sample_tris)
+    results: list[dict] = []
+    inv_step = 1.0 / COLOR_SLICE_STEP_MM
+    for item in items:
+        bounds = item["bounds_mm"]
+        xmin, ymin, zmin, xmax, ymax, zmax = bounds
+        dx, dy, dz = max(1e-6, xmax - xmin), max(1e-6, ymax - ymin), max(1e-6, zmax - zmin)
+        is_mc = len(item["colors"]) >= 2
+        if lock_z:
+            results.append({
+                "item_index": item["item_index"],
+                "object_id": item["object_id"],
+                "best_orientation": "original",
+                "original_score": 0.0,
+                "best_score": 0.0,
+                "score_gain": 0.0,
+                "is_multicolor": is_mc,
+                "colors": item["colors"],
+                "bounds_mm": [round(v, 4) for v in bounds],
+                "recommended_order": list(ORIENTATION_ORDER),
+                "orientations": [],
+            })
+            continue
+        bottom = [0.0] * 6
+        overhang = [0.0] * 6
+        xy_areas = [dx * dy, dx * dz, dx * dz, dy * dz, dy * dz, dx * dy]
+        z_heights = [dz, dy, dy, dx, dx, dz]
+        mc_slices = [0] * 6
+        mc_ratios = [0.0] * 6
+        nx = max(1, int(math.ceil(dx * inv_step))) if is_mc else 0
+        ny = max(1, int(math.ceil(dy * inv_step))) if is_mc else 0
+        nz = max(1, int(math.ceil(dz * inv_step))) if is_mc else 0
+        bx = [0] * nx if is_mc else None
+        by = [0] * ny if is_mc else None
+        bz = [0] * nz if is_mc else None
+
+        def _gen():
+            for vs, tris, scale, base_cid, tri_cids in item["meshes"]:
+                if is_mc and bx is not None and by is not None and bz is not None:
+                    base_bit = 1 << base_cid
+                    for idx_t, (i0, i1, i2) in enumerate(tris):
+                        x0, y0, z0 = vs[i0]
+                        x1, y1, z1 = vs[i1]
+                        x2, y2, z2 = vs[i2]
+                        bit = (1 << tri_cids[idx_t]) if tri_cids is not None else base_bit
+                        lx = min(x0, x1, x2); hx = max(x0, x1, x2)
+                        a = max(0, int((lx - xmin) * inv_step))
+                        b = min(nx - 1, int((hx - xmin) * inv_step))
+                        for k in range(a, b + 1): bx[k] |= bit
+                        ly = min(y0, y1, y2); hy = max(y0, y1, y2)
+                        a = max(0, int((ly - ymin) * inv_step))
+                        b = min(ny - 1, int((hy - ymin) * inv_step))
+                        for k in range(a, b + 1): by[k] |= bit
+                        lz = min(z0, z1, z2); hz = max(z0, z1, z2)
+                        a = max(0, int((lz - zmin) * inv_step))
+                        b = min(nz - 1, int((hz - zmin) * inv_step))
+                        for k in range(a, b + 1): bz[k] |= bit
+                        yield (x0, y0, z0, x1, y1, z1, x2, y2, z2, scale)
+                else:
+                    for i0, i1, i2 in tris:
+                        x0, y0, z0 = vs[i0]
+                        x1, y1, z1 = vs[i1]
+                        x2, y2, z2 = vs[i2]
+                        yield (x0, y0, z0, x1, y1, z1, x2, y2, z2, scale)
+
+        total_area = _accumulate_item_triangles(_gen(), bounds, bottom, overhang, None)
+        if total_area <= 1e-12:
+            results.append({
+                "item_index": item["item_index"],
+                "object_id": item["object_id"],
+                "best_orientation": "original",
+                "original_score": 0.0,
+                "best_score": 0.0,
+                "score_gain": 0.0,
+                "is_multicolor": is_mc,
+                "colors": item["colors"],
+                "bounds_mm": [round(v, 4) for v in bounds],
+                "recommended_order": list(ORIENTATION_ORDER),
+                "orientations": [],
+            })
+            continue
+        if is_mc and bx is not None and by is not None and bz is not None:
+            mc_x = sum(1 for m in bx if m & (m - 1))
+            mc_y = sum(1 for m in by if m & (m - 1))
+            mc_z = sum(1 for m in bz if m & (m - 1))
+            mc_slices = [mc_z, mc_y, mc_y, mc_x, mc_x, mc_z]
+            axis_bins = [nz, ny, ny, nx, nx, nz]
+            mc_ratios = [mc_slices[i] / max(1, axis_bins[i]) for i in range(6)]
+
+        w_contact, w_fp, w_ov, w_z, w_mc = _objective_weights(norm_obj, is_mc)
+        max_b = max(bottom)
+        min_z = min(z_heights) if min(z_heights) > 1e-9 else 1.0
+        min_mc = min(mc_slices) if is_mc else 0
+        max_mc = max(mc_slices) if is_mc else 0
+        entries = []
+        for i, name in enumerate(ORIENTATION_ORDER):
+            contact_norm = (bottom[i] / max_b) if max_b > 1e-9 else 0.0
+            fp_ratio = min(1.0, bottom[i] / max(1e-6, xy_areas[i]))
+            ov_ratio = overhang[i] / max(1e-6, total_area)
+            z_eff = min_z / max(1e-6, z_heights[i])
+            sc = w_contact * contact_norm + w_fp * fp_ratio + w_ov * (1.0 - min(1.0, ov_ratio * 2.0)) + w_z * z_eff
+            if is_mc:
+                mc_eff = 1.0 if max_mc == 0 else (min_mc + 1.0) / (mc_slices[i] + 1.0)
+                sc += w_mc * mc_eff
+            entries.append({
+                "orientation": name,
+                "score": round(sc, 4),
+                "bottom_contact_area_mm2": round(bottom[i], 2),
+                "overhang_area_ratio": round(ov_ratio, 4),
+                "z_height_mm": round(z_heights[i], 2),
+                "footprint_ratio": round(fp_ratio, 4),
+                "multicolor_slices": mc_slices[i],
+                "multicolor_slice_ratio": round(mc_ratios[i], 4),
+            })
+        order_idx = {n: i for i, n in enumerate(ORIENTATION_ORDER)}
+        entries.sort(key=lambda e: (-round(e["score"], 6), order_idx[e["orientation"]]))
+        orig_score = next(e["score"] for e in entries if e["orientation"] == "original")
+        top = entries[0]
+        if top["score"] - orig_score <= 1e-4:
+            best_orient = "original"
+            best_score = orig_score
+            gain = 0.0
+        else:
+            best_orient = top["orientation"]
+            best_score = top["score"]
+            gain = round(best_score - orig_score, 4)
+        results.append({
+            "item_index": item["item_index"],
+            "object_id": item["object_id"],
+            "best_orientation": best_orient,
+            "original_score": orig_score,
+            "best_score": best_score,
+            "score_gain": gain,
+            "is_multicolor": is_mc,
+            "colors": item["colors"],
+            "bounds_mm": [round(v, 4) for v in bounds],
+            "recommended_order": ["original", *(e["orientation"] for e in entries if e["orientation"] != "original")],
+            "orientations": entries,
+        })
+    return results
+
+
+def plan_multi_plate_split(source: Path, *, max_plates: int = 4) -> dict | None:
+    """Plan splitting independent <item>s across 2..max_plates plates to cut AMS swaps.
+
+    Returns None when splitting offers no AMS benefit (e.g. single object or all items
+    use the exact same single filament).
+    """
+    source = Path(source)
+    if source.suffix.lower() != ".3mf" or max_plates < 2:
+        return None
+    items = _load_3mf_items_for_analysis(source, max_sample_tris=20000)
+    if len(items) < 2:
+        return None
+
+    all_colors = set()
+    multi_items: list[dict] = []
+    mono_items: list[dict] = []
+    for it in items:
+        cset = set(it["colors"])
+        all_colors.update(cset)
+        if len(cset) >= 2:
+            multi_items.append(it)
+        else:
+            mono_items.append(it)
+
+    if len(all_colors) <= 1:
+        return None
+
+    groups: list[list[int]] = []
+    reason = ""
+    if multi_items and mono_items:
+        # Scenario A: mixed AMS scene (multicolor + monocolor on same plate).
+        mono_by_color: dict[str, list[int]] = {}
+        for it in mono_items:
+            key = it["colors"][0] if it["colors"] else "ext:1"
+            mono_by_color.setdefault(key, []).append(it["item_index"])
+        if 1 + len(mono_by_color) <= max_plates:
+            groups = [[it["item_index"] for it in multi_items]]
+            for color_key in sorted(mono_by_color):
+                groups.append(mono_by_color[color_key])
+        else:
+            groups = [
+                [it["item_index"] for it in multi_items],
+                [it["item_index"] for it in mono_items],
+            ]
+        reason = "mixed_multicolor_and_monocolor"
+    elif not multi_items:
+        # Scenario B: all items are monocolor, using >= 2 distinct filaments.
+        by_color: dict[str, list[int]] = {}
+        for it in mono_items:
+            key = it["colors"][0] if it["colors"] else "ext:1"
+            by_color.setdefault(key, []).append(it["item_index"])
+        if len(by_color) < 2:
+            return None
+        if len(by_color) <= max_plates:
+            groups = [by_color[k] for k in sorted(by_color)]
+        else:
+            sorted_keys = sorted(by_color)
+            groups = [[] for _ in range(max_plates)]
+            for idx_k, k in enumerate(sorted_keys):
+                groups[idx_k % max_plates].extend(by_color[k])
+        reason = "separate_monocolor_filaments"
+    else:
+        # Scenario C: all items are multicolor with incompatible color sets or large Z disparity.
+        by_palette: dict[tuple[str, ...], list[int]] = {}
+        for it in multi_items:
+            by_palette.setdefault(tuple(sorted(it["colors"])), []).append(it["item_index"])
+        if 2 <= len(by_palette) <= max_plates:
+            groups = [by_palette[k] for k in sorted(by_palette)]
+            reason = "incompatible_multicolor_sets"
+        else:
+            z_heights = [max(1e-6, it["bounds_mm"][5] - it["bounds_mm"][2]) for it in multi_items]
+            if max(z_heights) / min(z_heights) >= 2.0:
+                mid = (max(z_heights) + min(z_heights)) * 0.5
+                short = [it["item_index"] for it, zh in zip(multi_items, z_heights) if zh <= mid]
+                tall = [it["item_index"] for it, zh in zip(multi_items, z_heights) if zh > mid]
+                if short and tall:
+                    groups = [short, tall]
+                    reason = "z_height_disparity"
+
+    if len(groups) < 2 or len(groups) > max_plates:
+        return None
+    plate_colors = []
+    for g in groups:
+        cset = set()
+        for idx in g:
+            cset.update(items[idx]["colors"])
+        plate_colors.append(sorted(cset))
+    eliminates = any(len(cs) <= 1 for cs in plate_colors) or len(groups) > 1
+    return {
+        "plate_count": len(groups),
+        "plate_groups": [sorted(g) for g in groups],
+        "plate_colors": plate_colors,
+        "reason": reason,
+        "eliminates_cross_part_changes": eliminates,
+    }
+
+
+def _rewrite_3dmodel_items(
+    raw: bytes,
+    transform_by_item_idx: dict[int, tuple[float, ...]],
+    *,
+    ensure_bambu_version: bool = False,
+) -> bytes:
+    """Rewrite only <item transform="..."> attributes (and optionally BambuStudio:3mfVersion=1)."""
+    s = raw.decode("utf-8-sig")
+    root = ET.fromstring(raw)
+    build = root.find(CORE + "build")
+    if build is None:
+        raise GeometryError("No build")
+    items = build.findall(CORE + "item")
+    bounds = re.search(r"(<(?:[\w-]+:)?build\b[^>]*>)(.*?)(</(?:[\w-]+:)?build\s*>)", s, re.S)
+    if not bounds or not items:
+        raise GeometryError("Unsupported build XML")
+
+    i_tag = -1
+
+    def replace(m):
+        nonlocal i_tag
+        i_tag += 1
+        tag = m.group(0)
+        if i_tag not in transform_by_item_idx:
+            return tag
+        t = transform_by_item_idx[i_tag]
+        value = " ".join(format(v, ".15g") for v in t)
+        tm = re.search(r'\btransform\s*=\s*(["\'])(.*?)\1', tag, re.S)
+        if tm:
+            return tag[:tm.start()] + f'transform="{value}"' + tag[tm.end():]
+        return tag[:-2] + f' transform="{value}"/>' if tag.endswith("/>") else tag[:-1] + f' transform="{value}">'
+
+    inner, n = re.subn(r"<(?:[\w-]+:)?item\b[^>]*>", replace, bounds[2])
+    if n != len(items):
+        raise GeometryError("Build item count mismatch")
+    result = s[:bounds.start(2)] + inner + s[bounds.end(2):]
+    if ensure_bambu_version and "BambuStudio:3mfVersion" not in result:
+        m_res = re.search(r"<(?:[\w-]+:)?resources\b", result)
+        if m_res:
+            result = (
+                result[:m_res.start()]
+                + ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n '
+                + result[m_res.start():]
+            )
+    encoded = result.encode("utf-8")
+    parsed = ET.fromstring(encoded).find(CORE + "build")
+    if parsed is None or len(parsed.findall(CORE + "item")) != len(items):
+        raise GeometryError("Updated build could not be verified")
+    return encoded
+
+
+def rotate_project_items(
+    source: Path,
+    destination: Path,
+    item_orientations: list[str] | tuple[str, ...],
+    *,
+    item_bounds: list[list[float]] | None = None,
+) -> None:
+    """Rotate each printable <item> independently, ground to z_min=0, and pack if overlapping."""
+    for o in item_orientations:
+        if o not in ROTATIONS:
+            raise GeometryError(f"Unsupported rigid item rotation: {o}")
+    with zipfile.ZipFile(source) as z, zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as out:
+        bed_w, bed_h = _parse_bed_size(z)
+        for info in z.infolist():
+            if info.filename == "3D/3dmodel.model":
+                if info.file_size > MAX_MODEL_XML:
+                    raise GeometryError("Model XML too large")
+                raw = z.read(info)
+                root = ET.fromstring(raw)
+                build = root.find(CORE + "build")
+                if build is None:
+                    raise GeometryError("No build")
+                items = build.findall(CORE + "item")
+                printable = [idx for idx, it in enumerate(items) if it.get("printable", "1") in ("1", "true")]
+                if len(item_orientations) != len(printable):
+                    raise GeometryError("item_orientations length must match printable item count")
+                if item_bounds is not None and len(item_bounds) == len(printable):
+                    bounds_by_idx = {printable[k]: tuple(item_bounds[k]) for k in range(len(printable))}
+                else:
+                    bounds_by_idx = _compute_item_bounds(z, root, items, set(printable))
+
+                new_transforms: dict[int, tuple[float, ...]] = {}
+                aabbs: list[tuple[float, float, float, float]] = []
+                sizes_xy: list[tuple[float, float]] = []
+                for k, i_idx in enumerate(printable):
+                    orient = item_orientations[k]
+                    rot = ROTATIONS[orient]
+                    t_orig = _transform(items[i_idx].get("transform"))
+                    t_rot = _compose(t_orig, rot)
+                    xmin, ymin, zmin, xmax, ymax, zmax = bounds_by_idx[i_idx]
+                    corners = [_apply(rot, (x, y, zv)) for x in (xmin, xmax) for y in (ymin, ymax) for zv in (zmin, zmax)]
+                    rxmin = min(c[0] for c in corners); rxmax = max(c[0] for c in corners)
+                    rymin = min(c[1] for c in corners); rymax = max(c[1] for c in corners)
+                    rzmin = min(c[2] for c in corners)
+                    dx = (xmin + xmax) * 0.5 - (rxmin + rxmax) * 0.5
+                    dy = (ymin + ymax) * 0.5 - (rymin + rymax) * 0.5
+                    dz = -rzmin
+                    new_transforms[i_idx] = t_rot[:9] + (t_rot[9] + dx, t_rot[10] + dy, t_rot[11] + dz)
+                    cx = (xmin + xmax) * 0.5
+                    cy = (ymin + ymax) * 0.5
+                    w = rxmax - rxmin
+                    h = rymax - rymin
+                    aabbs.append((cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5))
+                    sizes_xy.append((w, h))
+
+                # Repack on bed if any rotated AABBs overlap or exit the bed.
+                needs_pack = False
+                for a_x0, a_y0, a_x1, a_y1 in aabbs:
+                    if a_x0 < 0.0 or a_y0 < 0.0 or a_x1 > bed_w or a_y1 > bed_h:
+                        needs_pack = True
+                        break
+                if not needs_pack:
+                    for i in range(len(aabbs)):
+                        ax0, ay0, ax1, ay1 = aabbs[i]
+                        for j in range(i + 1, len(aabbs)):
+                            bx0, by0, bx1, by1 = aabbs[j]
+                            if ax0 < bx1 + 2.0 and ax1 + 2.0 > bx0 and ay0 < by1 + 2.0 and ay1 + 2.0 > by0:
+                                needs_pack = True
+                                break
+                        if needs_pack:
+                            break
+                if needs_pack:
+                    centers = _pack_aabbs_on_bed(sizes_xy, bed_w, bed_h)
+                    for k, i_idx in enumerate(printable):
+                        old_cx = (aabbs[k][0] + aabbs[k][2]) * 0.5
+                        old_cy = (aabbs[k][1] + aabbs[k][3]) * 0.5
+                        new_cx, new_cy = centers[k]
+                        t_cur = new_transforms[i_idx]
+                        new_transforms[i_idx] = t_cur[:9] + (t_cur[9] + (new_cx - old_cx), t_cur[10] + (new_cy - old_cy), t_cur[11])
+
+                out.writestr(info, _rewrite_3dmodel_items(raw, new_transforms))
+            elif info.filename == "Metadata/slice_info.config" or _STALE_PLATE_ASSET_RE.fullmatch(info.filename):
+                continue
+            else:
+                with z.open(info) as r, out.open(info, "w") as w:
+                    import shutil
+                    shutil.copyfileobj(r, w, 1024 * 1024)
+
+
+def _rewrite_model_settings_plates(
+    raw: bytes | None,
+    printable_meta: list[tuple[str, int]],
+    plate_groups: list[list[int]] | tuple[tuple[int, ...], ...],
+) -> bytes:
+    """Preserve all <object> and <assemble> entries verbatim; replace <plate> blocks."""
+    existing_identify: dict[tuple[str, str], str] = {}
+    if raw is not None:
+        if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+            raise GeometryError("Invalid model-settings XML")
+        root = ET.fromstring(raw)
+        for pl in root.findall("plate"):
+            for mi in pl.findall("model_instance"):
+                kv = {m.get("key"): m.get("value") for m in mi.findall("metadata")}
+                if kv.get("object_id") and kv.get("identify_id"):
+                    existing_identify[(kv["object_id"], kv.get("instance_id", "0"))] = kv["identify_id"]
+        # Remove old <plate> elements while keeping <object> and <assemble>
+        for pl in list(root.findall("plate")):
+            root.remove(pl)
+    else:
+        root = ET.Element("config")
+
+    # Ensure <assemble/> exists after plates (canonical Orca layout)
+    assemble_el = root.find("assemble")
+    if assemble_el is not None:
+        root.remove(assemble_el)
+
+    next_id = 101
+    used_ids = set(existing_identify.values())
+    for p_idx, group in enumerate(plate_groups, start=1):
+        plate_el = ET.SubElement(root, "plate")
+        for k, v in (
+            ("plater_id", str(p_idx)),
+            ("plater_name", ""),
+            ("locked", "false"),
+            ("filament_map_mode", "Auto For Flush"),
+        ):
+            m = ET.SubElement(plate_el, "metadata")
+            m.set("key", k)
+            m.set("value", v)
+        for item_idx in group:
+            oid, inst_idx = printable_meta[item_idx]
+            inst_s = str(inst_idx)
+            ident = existing_identify.get((oid, inst_s))
+            if not ident:
+                while str(next_id) in used_ids:
+                    next_id += 1
+                ident = str(next_id)
+                used_ids.add(ident)
+                next_id += 1
+            mi = ET.SubElement(plate_el, "model_instance")
+            for k, v in (("object_id", oid), ("instance_id", inst_s), ("identify_id", ident)):
+                m = ET.SubElement(mi, "metadata")
+                m.set("key", k)
+                m.set("value", v)
+
+    if assemble_el is not None:
+        root.append(assemble_el)
+    else:
+        ET.SubElement(root, "assemble")
+
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def split_project_plates(
+    source: Path,
+    destination: Path,
+    plate_groups: list[list[int]] | tuple[tuple[int, ...], ...],
+    *,
+    item_bounds: list[list[float]] | None = None,
+) -> dict:
+    """Split printable items of a 3MF archive onto 2..4 plates using OrcaSlicer's verified plate grid.
+
+    Each plate p_idx (0-based) uses origin_x = (p_idx % 2) * (1.2 * bed_w),
+    origin_y = -(p_idx // 2) * (1.2 * bed_h). Items are packed per plate without
+    AABB overlap and grounded to z_min = 0.0.
+    """
+    if not (2 <= len(plate_groups) <= 4):
+        raise GeometryError("plate_groups must contain 2..4 plates")
+    with zipfile.ZipFile(source) as z, zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as out:
+        bed_w, bed_h = _parse_bed_size(z)
+        if "3D/3dmodel.model" not in z.namelist():
+            raise GeometryError("Missing 3D/3dmodel.model")
+        model_raw = z.read("3D/3dmodel.model")
+        root = ET.fromstring(model_raw)
+        build = root.find(CORE + "build")
+        if build is None:
+            raise GeometryError("No build")
+        items = build.findall(CORE + "item")
+        printable = [idx for idx, it in enumerate(items) if it.get("printable", "1") in ("1", "true")]
+        n_print = len(printable)
+
+        flat = [i for g in plate_groups for i in g]
+        if any(not g for g in plate_groups) or sorted(flat) != list(range(n_print)):
+            raise GeometryError("plate_groups must partition printable items 1-to-1 with no empty plates")
+
+        if item_bounds is not None and len(item_bounds) == n_print:
+            bounds_by_idx = {printable[k]: tuple(item_bounds[k]) for k in range(n_print)}
+        else:
+            bounds_by_idx = _compute_item_bounds(z, root, items, set(printable))
+
+        new_transforms: dict[int, tuple[float, ...]] = {}
+        for p_idx, group in enumerate(plate_groups):
+            origin_x = (p_idx % 2) * (_PLATE_GRID_FACTOR * bed_w)
+            origin_y = -(p_idx // 2) * (_PLATE_GRID_FACTOR * bed_h)
+            sizes_xy: list[tuple[float, float]] = []
+            for k in group:
+                xmin, ymin, _zmin, xmax, ymax, _zmax = bounds_by_idx[printable[k]]
+                sizes_xy.append((max(1e-3, xmax - xmin), max(1e-3, ymax - ymin)))
+            centers = _pack_aabbs_on_bed(sizes_xy, bed_w, bed_h)
+            for k, (cx, cy) in zip(group, centers):
+                i_idx = printable[k]
+                t_orig = _transform(items[i_idx].get("transform"))
+                xmin, ymin, zmin, xmax, ymax, _zmax = bounds_by_idx[i_idx]
+                dx = (origin_x + cx) - (xmin + xmax) * 0.5
+                dy = (origin_y + cy) - (ymin + ymax) * 0.5
+                dz = -zmin
+                new_transforms[i_idx] = t_orig[:9] + (t_orig[9] + dx, t_orig[10] + dy, t_orig[11] + dz)
+
+        # Build (object_id, instance_id) mapping matching Orca's per-object instance numbering.
+        inst_counter: dict[str, int] = {}
+        printable_meta: list[tuple[str, int]] = []
+        for i_idx in printable:
+            oid = items[i_idx].attrib["objectid"]
+            inst = inst_counter.get(oid, 0)
+            inst_counter[oid] = inst + 1
+            printable_meta.append((oid, inst))
+
+        updated_model = _rewrite_3dmodel_items(model_raw, new_transforms, ensure_bambu_version=True)
+        has_ms = "Metadata/model_settings.config" in z.namelist()
+        ms_raw = z.read("Metadata/model_settings.config") if has_ms else None
+        updated_ms = _rewrite_model_settings_plates(ms_raw, printable_meta, plate_groups)
+
+        for info in z.infolist():
+            name = info.filename
+            if name == "Metadata/slice_info.config" or _STALE_PLATE_ASSET_RE.fullmatch(name):
+                continue
+            if name == "3D/3dmodel.model":
+                out.writestr(info, updated_model)
+            elif name == "Metadata/model_settings.config":
+                out.writestr(info, updated_ms)
+            else:
+                with z.open(info) as r, out.open(info, "w") as w:
+                    import shutil
+                    shutil.copyfileobj(r, w, 1024 * 1024)
+        if not has_ms:
+            out.writestr("Metadata/model_settings.config", updated_ms)
+
+    return {
+        "plate_count": len(plate_groups),
+        "plate_groups": [list(g) for g in plate_groups],
+        "bed_size_mm": [bed_w, bed_h],
+    }

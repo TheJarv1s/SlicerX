@@ -286,8 +286,8 @@ def _write_sliced_3mf(
 
 
 class Wave3VersionTest(unittest.TestCase):
-    def test_package_version_is_040(self):
-        self.assertEqual(slicerx.__version__, "0.4.0")
+    def test_package_version_is_050(self):
+        self.assertEqual(slicerx.__version__, "0.5.0")
 
 
 class Wave3ColorAwarePreRankerTests(unittest.TestCase):

@@ -74,6 +74,10 @@ def compact_metrics(metrics: dict) -> dict:
             out["triangles"] = total
     if isinstance(metrics.get("first_layer"), dict):
         out["first_layer"] = metrics["first_layer"]
+    if metrics.get("plate_count", 1) > 1:
+        out["plate_count"] = metrics["plate_count"]
+        if metrics.get("plates"):
+            out["plates"] = list(metrics["plates"])
     if "error" in metrics and metrics["error"] is not None:
         out["error"] = metrics["error"]
     return out
@@ -120,6 +124,18 @@ def _compact_candidate(candidate: dict) -> dict:
         entry["adhesion_reasons"] = list(candidate["adhesion_reasons"])
     if candidate.get("adhesion_blocked"):
         entry["adhesion_blocked"] = True
+    if candidate.get("combo_sources"):
+        entry["combo_sources"] = list(candidate["combo_sources"])
+    pc = candidate.get("plate_count")
+    if pc is None and isinstance(m, dict):
+        pc = m.get("plate_count")
+    if isinstance(pc, int) and pc > 1:
+        entry["plate_count"] = pc
+        pls = candidate.get("plates")
+        if pls is None and isinstance(m, dict):
+            pls = m.get("plates")
+        if pls:
+            entry["plates"] = list(pls)
     return entry
 
 
@@ -178,6 +194,9 @@ def compact_report(report: dict) -> dict:
                 "waste_saved_percent",
                 "changes",
                 "note",
+                "combo_sources",
+                "plate_count",
+                "plates",
                 "sliced_3mf",
                 "vs_baseline",
                 "vs_winner",
@@ -193,7 +212,7 @@ def compact_report(report: dict) -> dict:
         out["warning_policy"] = report["warning_policy"]
     if "objective" in report:
         out["objective"] = report["objective"]
-    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "allow_non_orthogonal", "printer_profile", "repair"):
+    for c_key in ("lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk", "allow_non_orthogonal", "multi_plate", "printer_profile", "repair"):
         if c_key in report:
             out[c_key] = report[c_key]
     if isinstance(report.get("custom_rotations"), dict) and report["custom_rotations"]:
@@ -373,6 +392,8 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         lines.append("allow_adhesion_risk: true")
     if report.get("allow_non_orthogonal") is False:
         lines.append("allow_non_orthogonal: false")
+    if report.get("multi_plate") == "off":
+        lines.append("multi_plate: off")
     cr = report.get("custom_rotations")
     if isinstance(cr, dict) and cr:
         lines.append(f"custom_rotations: {', '.join(cr.keys())}")
@@ -426,6 +447,10 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
             segments.append(f"diff: {diff_str}")
         if alt.get("adhesion_risk") in ("medium", "high"):
             segments.append(f"adhesion: {alt['adhesion_risk']}")
+        if alt.get("combo_sources"):
+            segments.append("sources: " + " + ".join(str(s) for s in alt["combo_sources"]))
+        if alt.get("plate_count") and alt["plate_count"] > 1:
+            segments.append(f"plates={alt['plate_count']}")
         if alt.get("note"):
             segments.append(f"note: {alt['note']}")
         segments.append(f"export: slicerx export-candidate <run_dir> {alt_name}")
@@ -487,6 +512,9 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
                 else:
                     a_text = f"adhesion: {c['adhesion_risk']}"
                 status = a_text if status == "ok" else f"{status}; {a_text}"
+            pc = c.get("plate_count") or (m.get("plate_count") if isinstance(m, dict) else 1) or 1
+            if pc > 1:
+                status = f"plates={pc}" if status == "ok" else f"plates={pc}; {status}"
             row = ",".join([
                 _cell(name),
                 _cell(group),
@@ -514,6 +542,7 @@ def _render_report_toon(lines: list[str], report: dict) -> None:
         "review_alternative", "artifacts", "candidates", "unverified", "error",
         "lock_z", "no_supports", "max_time", "max_waste", "allow_adhesion_risk",
         "allow_non_orthogonal", "custom_rotations", "orientation_ranking",
+        "multi_plate",
         "printer_profile", "repair", "printer_remap", "mesh_repair",
     }
     for key, value in report.items():

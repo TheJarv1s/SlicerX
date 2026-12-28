@@ -108,6 +108,7 @@ class Jobs:
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
         allow_non_orthogonal: bool = True,
+        multi_plate: str = "auto",
         printer_profile: str | None = None,
         repair: str = "auto",
     ):
@@ -119,6 +120,7 @@ class Jobs:
             lock_z=lock_z, no_supports=no_supports, max_time=max_time, max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
             allow_non_orthogonal=allow_non_orthogonal,
+            multi_plate=multi_plate,
             printer_profile=printer_profile, repair=repair,
             orca_exe=self.exe if self.exe.is_file() else None,
         )
@@ -168,6 +170,7 @@ class Jobs:
         max_waste: float | None = None,
         allow_adhesion_risk: bool = False,
         allow_non_orthogonal: bool = True,
+        multi_plate: str = "auto",
         printer_profile: str | None = None,
         repair: str = "auto",
     ):
@@ -190,6 +193,7 @@ class Jobs:
             lock_z, no_supports, max_time, max_waste
         )
         norm_repair = engine.normalize_repair_mode(repair)
+        norm_multi_plate = engine.normalize_multi_plate_mode(multi_plate)
         norm_printer_profile = engine._normalize_printer_profile(printer_profile)
         options = dict(
             orientations=None if orientations is None else list(orientations),
@@ -207,6 +211,7 @@ class Jobs:
             max_waste=max_waste,
             allow_adhesion_risk=allow_adhesion_risk,
             allow_non_orthogonal=allow_non_orthogonal,
+            multi_plate=norm_multi_plate,
             printer_profile=norm_printer_profile,
             repair=norm_repair,
         )

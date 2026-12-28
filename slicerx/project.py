@@ -20,7 +20,8 @@ _PROCESS_LOCK_KEYS = frozenset({
     'support_threshold_angle', 'support_top_z_distance', 'support_bottom_z_distance',
     'support_interface_top_layers', 'support_interface_bottom_layers',
     'support_filament', 'support_interface_filament',
-    'enable_prime_tower', 'flush_into_infill', 'flush_into_support', 'flush_multiplier',
+    'enable_prime_tower', 'prime_tower_width', 'prime_tower_brim_width', 'wipe_tower_wall_type',
+    'flush_into_infill', 'flush_into_support', 'flush_multiplier',
     'print_sequence', 'fuzzy_skin', 'fuzzy_skin_thickness', 'fuzzy_skin_point_distance',
     'seam_position', 'outer_wall_speed', 'inner_wall_speed', 'travel_speed',
     'brim_type', 'brim_width',
@@ -123,3 +124,6 @@ def prepare_project(source: Path, destination: Path) -> tuple[dict, bool]:
     cfg, reset = normalized_config(project_config(source))
     write_project(source, destination, cfg, strip_slice=True)
     return cfg, reset
+
+
+from .geometry import split_project_plates  # noqa: E402,F401

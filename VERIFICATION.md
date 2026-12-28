@@ -1,6 +1,6 @@
 # Verification
 
-Release 0.4.0 is validated with **131 offline unit tests** (zero `ResourceWarning`s) covering selection, archive and geometry validation, color-aware 6-orientation pre-ranking, constraints (`--lock-z`, `--no-supports`, `--max-time`, `--max-waste`), first-layer G-code adhesion analysis and auto `adhesion-brim`, Stage 2 AMS waste optimization (`ams-flush-support`, `ams-flush-infill`, `ams-flush-multiplier`), rotated 3MF grounding and in-plane Z-rotation checks, `--warning-policy {no-new,strict,allow}`, `review_alternative` highlighting, `slicerx export-candidate`, round-trip compatibility, tuning policy, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
+Release 0.5.0 is validated with **175 offline unit tests** covering selection, archive and geometry validation, profile remapping (`--printer-profile`) and stdlib mesh repair (`--repair`), color-aware 6-orientation + non-orthogonal SO(3) support face (`face-1`, `face-2`) pre-ranking, constraints (`--lock-z`, `--no-supports`, `--max-time`, `--max-waste`), first-layer G-code adhesion analysis (`support_cradled`, multi-plate worst-plate aggregation) and auto `adhesion-brim`, `--objective strong`, expanded Stage 2 levers (`ams-tower-compact`, `strong-walls`, `strong-infill`, `infill-light`, `combo-*`), smart per-object orientation (`items-best-orient`), multi-plate AMS splitting (`--multi-plate {auto,off}`, `multi-plate-split`), rotated 3MF grounding and in-plane Z-rotation checks, `--warning-policy {no-new,strict,allow}`, `review_alternative` highlighting, `slicerx export-candidate`, round-trip compatibility, compact TOON/JSON formatters, AXI CLI discovery and exit codes, atomic request receipts, workspace boundaries, MCP tool registration, and loopback REST endpoints. The GitHub workflow executes the offline suite only.
 
 - [AXI CLI specification and safety guarantees](docs/axi-cli.md)
 - [Project round-trip compatibility and Bambu-mode GUI verification](docs/project-roundtrip.md)
@@ -9,6 +9,15 @@ Release 0.4.0 is validated with **131 offline unit tests** (zero `ResourceWarnin
 - [Gothic Castle benchmark](docs/benchmark-castle.md)
 
 No physical printer was connected. Print estimates, material use, mesh preservation and safety-policy checks are not a physical print quality guarantee.
+
+## 0.5.0 release
+
+- 175 offline tests passed (`uv run --no-sync python -m unittest discover -s tests -v`).
+- Wave 1: OrcaSlicer `.opc`/JSON profile indexing, `--printer-profile <name|auto>`, and pure-stdlib mesh repair (`--repair {auto,always,off}`).
+- Wave 2: external non-orthogonal SO(3) support faces (`face-1`, `face-2`) and `support_cradled` first-layer adhesion classification.
+- Wave 3: `--objective strong`, verified Stage 2 levers (`ams-tower-compact`, `strong-walls`, `strong-infill`, `infill-light`), and `combo-*` auto-combiner.
+- Wave 4: smart per-object orientation (`items-best-orient`), multi-plate AMS splitting (`--multi-plate {auto,off}`, `multi-plate-split`), multi-plate metrics/adhesion aggregation, and round-trip export verification.
+- Verified live with OrcaSlicer 2.5.5 (mixed 2-object AMS scene, `multi-plate-split` round-trip, `NASA_DSS_Quadrapod` regression) and `scripts/smoke_transports.py` (MCP 7 tools + REST).
 
 ## 0.4.0 release
 
